@@ -1,0 +1,135 @@
+.reddit-stash-agent-page {
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 2rem 1rem;
+}
+
+.reddit-stash-agent-page h2 {
+  margin-bottom: 1rem;
+}
+
+.reddit-stash-agent-row {
+  display: flex;
+  gap: 1rem;
+  padding: 0.15rem 0;
+}
+
+.reddit-stash-agent-row > span:first-child {
+  flex: 0 0 9rem;
+  color: #adb5bd;
+}
+
+.reddit-stash-agent-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.reddit-stash-agent-log {
+  max-height: 60vh;
+  overflow: auto;
+  padding: 0.75rem;
+  background: rgba(0, 0, 0, 0.3);
+  border-radius: 0.25rem;
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+}
+
+.reddit-stash-agent-cookies textarea {
+  font-family: monospace;
+  font-size: 0.8rem;
+}
+
+.reddit-stash-agent-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.reddit-stash-agent-download-form {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.reddit-stash-agent-download-form input {
+  flex: 1 1 auto;
+}
+
+.reddit-stash-agent-job-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0;
+}
+
+.reddit-stash-agent-job-url {
+  overflow-wrap: anywhere;
+}
+
+.reddit-stash-agent-link {
+  display: inline-block;
+  margin-right: 0.75rem;
+}
+
+.reddit-stash-agent-recent {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0;
+  border-top: 1px solid rgba(128, 128, 128, 0.2);
+  font-size: 0.85rem;
+}
+
+.reddit-stash-agent-recent-title {
+  flex: 1 1 12rem;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reddit-stash-agent-source {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0;
+  border-top: 1px solid rgba(128, 128, 128, 0.2);
+  font-size: 0.9rem;
+}
+
+.reddit-stash-agent-source-meta {
+  flex: 1 1 auto;
+}
+
+.reddit-stash-agent-performer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 1rem 0;
+  padding: 0.75rem;
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  border-radius: 0.25rem;
+}
+
+.reddit-stash-agent-weight-input {
+  flex: 0 0 7rem !important;
+}
+
+.reddit-stash-agent-options-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: 0.75rem;
+}
+
+.reddit-stash-agent-options-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin: 0;
+  font-size: 0.85rem;
+  color: #adb5bd;
+}

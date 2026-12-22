@@ -1,0 +1,563 @@
+import hmac
+import json
+import os
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.interval import IntervalTrigger
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
+from pydantic import BaseModel, Field
+
+from app import __version__
+from app.commands import performer_links, placeholders, retention, source_scan
+from app.database.database import SessionLocal
+from app.database.models import RedditSource
+from app.providers.reddit.rss import CookieError, login_cookie_status, parse_cookie_export, save_cookies
+from app.reddit.parser import parse_post_url, parse_source_input
+from app.runtime import post_downloads, runner, ui_settings
+from app.runtime.sync_state import read_status, write_status
+from app.settings import DATA_DIR, load_config
+from app.stash.client import StashError
+
+SCHEDULER_CONFIG_FILE = os.path.join(DATA_DIR, "scheduler-config.json")
+JOB_ID = "reddit-sync"
+# First automatic run after enabling, when no sync ever ran.
+FIRST_RUN_DELAY = timedelta(minutes=5)
+# An overdue run (e.g. after a restart) starts this long after startup.
+OVERDUE_RUN_DELAY = timedelta(minutes=1)
+
+config = load_config()
+scheduler = BackgroundScheduler(timezone="UTC")
+
+
+# POST /api/download with wait=true returns 202 with the running job after this long.
+DOWNLOAD_WAIT_SECONDS = 30 * 60
+
+
+class SchedulerConfig(BaseModel):
+    enabled: bool = False
+    interval_hours: float = Field(default=6, gt=0)
+
+
+class CookiesRequest(BaseModel):
+    # Cookie-Editor JSON export or Netscape cookies.txt, as pasted.
+    cookies: str = Field(max_length=200_000)
+
+
+class PostListRequest(BaseModel):
+    # Post links as seen in the browser (userscript) or shared from the phone.
+    urls: list[str] = Field(min_length=1, max_length=200)
+
+
+class DownloadRequest(BaseModel):
+    url: str
+    wait: bool = False
+
+
+class SourceRequest(BaseModel):
+    # Subreddit/user: r/NAME, u/NAME, @NAME, a bare name (subreddit), or a full Reddit URL.
+    url: str = Field(max_length=500)
+
+
+class SourceCheckRequest(BaseModel):
+    # false: only manually added sources; true: also performer Reddit URLs.
+    all: bool = False
+
+
+class ClearDownloadsRequest(BaseModel):
+    # None = all finished jobs, or a status such as "failed".
+    status: str | None = None
+
+
+class PerformerLinkRequest(BaseModel):
+    performer_id: str | None = None
+    # true: remove every performer from downloaded Reddit scenes/images/galleries
+    all: bool = False
+
+
+class OptionsRequest(BaseModel):
+    external_media_only: bool | None = None
+    source_post_limit: int | None = None
+    retention_max_posts: int | None = None
+    retention_keep_ocount: int | None = None
+
+
+class WeightsConfigRequest(BaseModel):
+    config: dict
+
+
+def source_to_dict(source):
+    if source.source_type == "multireddit":
+        owner, _, multi = (source.source_name or "").partition("/")
+        label = "m/" + (source.source_name or "")
+        url = f"https://www.reddit.com/user/{owner}/m/{multi}/"
+    elif source.source_type == "subreddit":
+        label = "r/" + (source.source_name or "")
+        url = "https://www.reddit.com/r/" + (source.source_name or "") + "/"
+    else:
+        label = "u/" + (source.source_name or "")
+        url = "https://www.reddit.com/user/" + (source.source_name or "") + "/"
+    return {
+        "id": source.id,
+        "source_type": source.source_type,
+        "source_name": source.source_name,
+        "label": label,
+        "url": url,
+        "last_scan": source.last_scan.isoformat() if source.last_scan else None,
+        "manual": source.performer_id is None,
+        "paused": bool(source.paused),
+    }
+
+
+def list_sources(manual_only=True):
+    post_downloads.ensure_db(config)
+    db = SessionLocal()
+    try:
+        query = db.query(RedditSource)
+        if manual_only:
+            query = query.filter(RedditSource.performer_id.is_(None))
+        sources = query.order_by(RedditSource.source_type, RedditSource.source_name).all()
+        return [source_to_dict(source) for source in sources]
+    finally:
+        db.close()
+
+
+def load_scheduler_config():
+    data = {"enabled": False, "interval_hours": 6.0}
+    try:
+        with open(SCHEDULER_CONFIG_FILE) as f:
+            data.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    return data
+
+
+def save_scheduler_config(data):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    temp_file = SCHEDULER_CONFIG_FILE + ".tmp"
+    with open(temp_file, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(temp_file, SCHEDULER_CONFIG_FILE)
+
+
+def _parse_time(value):
+    try:
+        return datetime.fromisoformat(value) if value else None
+    except ValueError:
+        return None
+
+
+def compute_next_run(interval, last_started_at, now=None):
+    """Next run based on the last sync, so restarts and config pushes never postpone it."""
+    now = now or datetime.now(UTC)
+    if last_started_at is None:
+        return now + FIRST_RUN_DELAY
+
+    candidate = last_started_at + interval
+    return max(candidate, now + OVERDUE_RUN_DELAY) if candidate < now else candidate
+
+
+def scheduled_sync():
+    try:
+        result = runner.start_sync("scheduler", wait=True)
+        print(f"Scheduled sync finished with exit code {result['exit_code']}", flush=True)
+    except runner.AlreadyRunning:
+        print("Scheduled sync skipped: sync already running", flush=True)
+
+
+def apply_scheduler_config(data):
+    """(Re)schedule the job. Does nothing when the job already matches the config."""
+    job = scheduler.get_job(JOB_ID)
+
+    if not data["enabled"]:
+        if job:
+            scheduler.remove_job(JOB_ID)
+        return
+
+    interval = timedelta(hours=float(data["interval_hours"]))
+    if job and job.trigger.interval == interval:
+        return
+
+    last_started = _parse_time(read_status().get("last_started_at"))
+    next_run = compute_next_run(interval, last_started)
+
+    scheduler.add_job(
+        scheduled_sync,
+        trigger=IntervalTrigger(seconds=interval.total_seconds(), start_date=next_run, timezone="UTC"),
+        id=JOB_ID,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
+
+
+def get_scheduler_status():
+    data = load_scheduler_config()
+    job = scheduler.get_job(JOB_ID)
+    next_run_at = job.next_run_time.astimezone(UTC).isoformat() if job and job.next_run_time else None
+    return {
+        "enabled": bool(data["enabled"]),
+        "interval_hours": float(data["interval_hours"]),
+        "next_run_at": next_run_at,
+    }
+
+
+def require_token(authorization: str | None = Header(default=None)):
+    token = config["agent"]["token"]
+    if not token:
+        return
+    if not hmac.compare_digest((authorization or "").encode(), f"Bearer {token}".encode()):
+        raise HTTPException(status_code=401, detail="Missing or wrong API token")
+
+
+@asynccontextmanager
+async def lifespan(app):
+    if not config["agent"]["token"]:
+        print("WARNING: AGENT_TOKEN is not set; the API is open to everyone who can reach this port.", flush=True)
+
+    post_downloads.mark_interrupted()
+    scheduler.start()
+    try:
+        apply_scheduler_config(load_scheduler_config())
+        yield
+    finally:
+        scheduler.shutdown(wait=False)
+
+
+app = FastAPI(title="Reddit Stash Agent API", version=__version__, lifespan=lifespan)
+api = [Depends(require_token)]
+
+
+@app.get("/api/health")
+def health():
+    return {
+        "status": "ok",
+        "service": "reddit-stash-agent",
+        "version": __version__,
+        "auth_required": bool(config["agent"]["token"]),
+    }
+
+
+@app.get("/api/status", dependencies=api)
+def get_status():
+    result = read_status()
+    result["scheduler"] = get_scheduler_status()
+    result["reddit_cookies"] = login_cookie_status(config["reddit"]["cookies"])
+    result["last_download"] = post_downloads.last_job()
+    result["version"] = __version__
+    return result
+
+
+@app.get("/api/config", dependencies=api)
+def get_config():
+    return get_scheduler_status()
+
+
+@app.put("/api/config", dependencies=api)
+def update_config(new_config: SchedulerConfig):
+    data = {"enabled": new_config.enabled, "interval_hours": float(new_config.interval_hours)}
+    save_scheduler_config(data)
+    apply_scheduler_config(data)
+    return get_scheduler_status()
+
+
+@app.post("/api/sync", status_code=status.HTTP_202_ACCEPTED, dependencies=api)
+def start_sync():
+    try:
+        result = runner.start_sync("api")
+    except runner.AlreadyRunning:
+        raise HTTPException(status_code=409, detail="Sync already running") from None
+    except runner.StartError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from None
+
+    return {"accepted": True, "pid": result["pid"], "message": "Sync started"}
+
+
+@app.post("/api/sync/cancel", status_code=status.HTTP_202_ACCEPTED, dependencies=api)
+def cancel_sync():
+    if not runner.cancel_sync():
+        raise HTTPException(status_code=409, detail="No sync running that this agent can cancel")
+    return {"accepted": True, "message": "Cancel requested"}
+
+
+@app.get("/api/logs", dependencies=api)
+def get_logs(lines: int = Query(default=200, ge=1, le=5000)):
+    log_file = read_status().get("log_file")
+    return {"log_file": log_file, "lines": runner.tail(log_file, lines).splitlines()}
+
+
+@app.post("/api/logs/clear", dependencies=api)
+def clear_logs():
+    """Delete the stored sync run logs of the current/last run."""
+    current = read_status()
+    if current.get("running"):
+        raise HTTPException(status_code=409, detail="A sync is running; cancel it before clearing logs")
+    removed = runner.clear_logs()
+    current["log_file"] = None
+    write_status(current)
+    print(f"Sync logs cleared ({removed} files)", flush=True)
+    return {"cleared": removed}
+
+
+@app.post("/api/download", status_code=status.HTTP_202_ACCEPTED, dependencies=api)
+def download_post(request: DownloadRequest, response: Response):
+    """Queue a download of one Reddit post. wait=true blocks until it ends (200)."""
+    try:
+        parse_post_url(request.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    job = post_downloads.submit(config, request.url)
+    if request.wait:
+        job = post_downloads.wait(job["id"], DOWNLOAD_WAIT_SECONDS)
+        if job["status"] not in post_downloads.ACTIVE:
+            response.status_code = status.HTTP_200_OK
+    return job
+
+
+@app.get("/api/download/{job_id}", dependencies=api)
+def get_download(job_id: str):
+    job = post_downloads.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown download")
+    return job
+
+
+@app.get("/api/downloads", dependencies=api)
+def list_downloads(limit: int = Query(default=20, ge=1, le=post_downloads.KEEP_JOBS)):
+    return {"downloads": post_downloads.list_jobs(limit)}
+
+
+@app.post("/api/downloads/clear", dependencies=api)
+def clear_downloads(request: ClearDownloadsRequest):
+    """Remove finished download jobs from the recent list (and their logs). Active jobs stay."""
+    result = post_downloads.clear_jobs(request.status)
+    if result["removed"]:
+        print(f"Download history cleared ({result['removed']} jobs)", flush=True)
+    return result
+
+
+@app.put("/api/cookies", dependencies=api)
+def update_cookies(request: CookiesRequest):
+    """Replace the Reddit login cookies used for RSS and downloads."""
+    try:
+        cookies = parse_cookie_export(request.cookies)
+    except CookieError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    path = config["reddit"]["cookies"]
+    save_cookies(cookies, path)
+    print(f"Reddit cookies updated ({len(cookies)} cookies)", flush=True)
+    return login_cookie_status(path)
+
+
+@app.get("/api/options", dependencies=api)
+def get_options():
+    settings = ui_settings.load_settings()
+    retention = ui_settings.retention_settings(config)
+    return {
+        "external_media_only": bool(settings.get("external_media_only")),
+        "source_post_limit": ui_settings.source_post_limit(config),
+        "retention_max_posts": retention["max_posts"],
+        "retention_keep_ocount": retention["keep_ocount"],
+    }
+
+
+@app.put("/api/options", dependencies=api)
+def update_options(request: OptionsRequest):
+    ui_settings.update_settings(request.model_dump(exclude_unset=True))
+    return get_options()
+
+
+@app.get("/api/weights", dependencies=api)
+def get_weights():
+    return ui_settings.load_settings().get("weights") or {"active_preset": "Default", "presets": {"Default": {}}}
+
+
+@app.put("/api/weights", dependencies=api)
+def update_weights(request: WeightsConfigRequest):
+    return ui_settings.save_weights(request.config)
+
+
+@app.get("/api/sources", dependencies=api)
+def get_sources(all: bool = Query(default=False)):
+    """Subreddits and users added in the UI (or all sources with all=true)."""
+    return {"sources": list_sources(manual_only=not all)}
+
+
+@app.post("/api/sources", dependencies=api)
+def add_source(request: SourceRequest):
+    try:
+        source_type, source_name = parse_source_input(request.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    post_downloads.ensure_db(config)
+    db = SessionLocal()
+    try:
+        existing = (
+            db.query(RedditSource)
+            .filter(
+                RedditSource.performer_id.is_(None),
+                RedditSource.source_type == source_type,
+                RedditSource.source_name == source_name,
+            )
+            .first()
+        )
+        if existing is not None:
+            return {"source": source_to_dict(existing), "already_exists": True}
+
+        source = RedditSource(performer_id=None, source_type=source_type, source_name=source_name)
+        db.add(source)
+        db.commit()
+        db.refresh(source)
+        print(f"Manual Reddit source added: {source_type}:{source_name}", flush=True)
+        return {"source": source_to_dict(source), "already_exists": False}
+    finally:
+        db.close()
+
+
+@app.delete("/api/sources/{source_id}", dependencies=api)
+def remove_source(source_id: int):
+    post_downloads.ensure_db(config)
+    db = SessionLocal()
+    try:
+        source = db.query(RedditSource).filter_by(id=source_id).first()
+        if source is None:
+            raise HTTPException(status_code=404, detail="Unknown source")
+        if source.performer_id is not None:
+            raise HTTPException(
+                status_code=400,
+                detail="This source comes from a Stash performer; remove the Reddit URL on the performer instead",
+            )
+        label = source_to_dict(source)["label"]
+        db.delete(source)
+        db.commit()
+        print(f"Manual Reddit source removed: {source.source_type}:{source.source_name}", flush=True)
+        return {"removed": True, "label": label}
+    finally:
+        db.close()
+
+
+@app.post("/api/sources/check", dependencies=api)
+def check_sources(request: SourceCheckRequest):
+    """Scan sources for recent posts and queue the new ones for download."""
+    post_downloads.ensure_db(config)
+    result = source_scan.scan_sources(config, manual_only=not request.all)
+    result.pop("new_urls", None)
+    result.pop("new_posts", None)
+    pending_posts = placeholders.pending_posts()
+    try:
+        result.update(placeholders.create_placeholder_galleries(config, pending_posts))
+    except Exception as exc:
+        print(f"Placeholder galleries failed: {type(exc).__name__}: {exc}", flush=True)
+    sync_started = False
+    posts = []
+    queued = 0
+
+    if ui_settings.external_media_only():
+        return {**result, "queued": 0, "sync_started": False, "external_media_only": True, "posts": []}
+
+    # Queue every pending post, including placeholders created while External media only was on.
+    new_urls = [post.get("url") for post in pending_posts if post.get("url")]
+
+    # A large batch is much faster through the sync pipeline (parallel gallery-dl downloads and
+    # one Stash scan for all files) than as individual post-download jobs.
+    if len(new_urls) > 25:
+        try:
+            runner.start_sync("api")
+            sync_started = True
+            queued = len(new_urls)
+            print(f"Started bulk sync for {len(new_urls)} new posts", flush=True)
+        except runner.AlreadyRunning:
+            posts = post_downloads.submit_many(config, new_urls)
+            queued = sum(1 for post in posts if post.get("status") == "queued")
+        except runner.StartError as exc:
+            print(f"Could not start bulk sync ({exc}); queueing individual post downloads", flush=True)
+            posts = post_downloads.submit_many(config, new_urls)
+            queued = sum(1 for post in posts if post.get("status") == "queued")
+    elif new_urls:
+        posts = post_downloads.submit_many(config, new_urls)
+        queued = sum(1 for post in posts if post.get("status") == "queued")
+
+    return {
+        **result,
+        "queued": queued,
+        "sync_started": sync_started,
+        "posts": posts,
+    }
+
+
+@app.post("/api/retention/run", dependencies=api)
+def run_retention():
+    """Prune old Reddit posts beyond retention.max_posts unless marked with o_counter >= keep_ocount."""
+    post_downloads.ensure_db(config)
+    try:
+        return retention.run(config, dry_run=False)
+    except StashError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+
+
+@app.post("/api/performers/link", dependencies=api)
+def link_performer(request: PerformerLinkRequest):
+    performer_id = str(request.performer_id or "").strip()
+    if not performer_id:
+        raise HTTPException(status_code=400, detail="performer_id is required")
+    post_downloads.ensure_db(config)
+    try:
+        return performer_links.link_performer(config, performer_id)
+    except performer_links.PerformerLinkError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except StashError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+
+
+@app.post("/api/performers/unlink", dependencies=api)
+def unlink_performer(request: PerformerLinkRequest):
+    post_downloads.ensure_db(config)
+    try:
+        if request.all:
+            return performer_links.unlink_all_performers(config)
+        performer_id = str(request.performer_id or "").strip()
+        if not performer_id:
+            raise HTTPException(status_code=400, detail="performer_id is required unless all is true")
+        return performer_links.unlink_performer(config, performer_id)
+    except performer_links.PerformerLinkError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except StashError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+
+
+@app.post("/api/posts/lookup", dependencies=api)
+def lookup_posts(request: PostListRequest):
+    """Which of these posts the agent already has: downloaded | queued | new | unknown | invalid."""
+    return {"posts": post_downloads.lookup(config, request.urls)}
+
+
+@app.post("/api/posts/download", status_code=status.HTTP_202_ACCEPTED, dependencies=api)
+def download_posts(request: PostListRequest):
+    """Queue all posts the agent does not have yet (one download job each, run one after another)."""
+    posts = post_downloads.submit_many(config, request.urls)
+    counts = {}
+    for post in posts:
+        counts[post["status"]] = counts.get(post["status"], 0) + 1
+    return {"posts": posts, "counts": counts}
+
+
+USERSCRIPT_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "userscript", "reddit-stash-agent.user.js")
+
+
+@app.get("/reddit-stash-agent.user.js")
+def userscript(request: Request):
+    """Browser userscript (Tampermonkey/Violentmonkey), pre-filled with this agent's address. Holds no secrets."""
+    base = str(request.base_url).rstrip("/")
+    with open(USERSCRIPT_FILE) as f:
+        script = f.read()
+    script = (
+        script.replace("__AGENT_URL__", base)
+        .replace("__AGENT_HOST__", request.url.hostname or "localhost")
+        .replace("__VERSION__", __version__)
+    )
+    return Response(script, media_type="application/javascript; charset=utf-8")

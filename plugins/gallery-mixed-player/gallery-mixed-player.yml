@@ -1,0 +1,16 @@
+name: Gallery Mixed Player
+description: Fullscreen slideshow/player that goes through all galleries, including linked video scenes.
+version: 1.7.0
+url: https://github.com/
+
+ui:
+  csp:
+    connect-src:
+      - "https://v.redd.it"
+      - "https://*.redd.it"
+      - "https://*.redgifs.com"
+      - "https://redgifs.com"
+  javascript:
+    - gallery-mixed-player.js
+  css:
+    - gallery-mixed-player.css

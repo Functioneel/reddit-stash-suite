@@ -1,0 +1,9 @@
+APScheduler==3.11.3
+fastapi==0.162.0
+feedparser==6.0.14
+gallery-dl==1.32.17
+PyYAML==6.0.3
+requests==2.34.2
+SQLAlchemy==2.1.6
+uvicorn==0.54.0
+yt-dlp==2026.8.19

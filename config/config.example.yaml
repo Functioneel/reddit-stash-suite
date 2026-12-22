@@ -1,0 +1,45 @@
+# Copy to config/config.yaml. Secrets can also go into .env instead (see .env.example);
+# environment variables override this file.
+
+stash:
+  # URL under which the agent container reaches Stash.
+  url: http://192.168.1.10:9999
+  # Stash > Settings > Security > API Key. Or STASH_API_KEY in .env.
+  api_key: ""
+
+reddit:
+  # Cookies of a logged-in Reddit session, used for RSS and gallery-dl. Without them Reddit blocks
+  # downloads. Browser export as JSON (list of {name, value, domain, ...}) or Netscape cookies.txt.
+  cookies: /config/reddit-cookies.json
+  # Pause between Reddit requests (RSS, fix_gallery_order), to avoid Reddit rate limits.
+  request_delay_seconds: 2
+  # Reddit shut down its RSS feeds in November 2026, so the sync skips the RSS scan by default.
+  rss_scan: false
+  # How many recent posts to read from a subreddit/user/multireddit source per scan.
+  source_post_limit: 500
+
+downloads:
+  # Folder inside a Stash library. The path must be identical in Stash and in this container.
+  root: /Stash/Download/Reddit
+  # Give up on a post after this many failed downloads.
+  max_attempts: 5
+  # gallery-dl imitates this browser; Reddit blocks the default client.
+  gallery_dl_browser: firefox
+
+database:
+  path: /data/reddit-agent.db
+
+agent:
+  # Token for the HTTP API; the Stash plugin sends it. Or AGENT_TOKEN in .env.
+  token: ""
+  # How many downloads run at once (single-post jobs and bulk sync downloads).
+  download_workers: 3
+
+retention:
+  # Keep the newest N downloaded Reddit posts. Older posts are deleted from Stash and disk,
+  # except posts with a Stash scene/image O Count of at least keep_ocount. 0 disables pruning.
+  max_posts: 500
+  keep_ocount: 1
+
+# true: galleries and performer links are only printed, not written to Stash.
+dry_run: false
