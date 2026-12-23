@@ -95,6 +95,10 @@ logs `play-no-video` in debug mode so this class of bug is visible immediately.
 - On phones playback starts once each track has init + 2 appended segments; the rest of the first
   loop and later loops are appended paced at 35 ms. Waiting for the whole first loop before
   starting made every swipe wait for a full clip's appends.
+- Do **not** publish the MSE blob URL (`setExternalVideoSrc` + `videoLoading=false`) to the play
+  effect before the initial segments are appended. Doing that let the browser start on the first
+  decoded frame and then stall 150–400 ms waiting for the rest of the start-up appends — visible
+  as `lg=...@0.03–0.12` after every swipe. Set those states from the MSE `onReady` callback instead.
 - Loops are extended only near the end of the already-buffered timeline, not at startup. The loop
   monitor starts from the real `playing` event.
 - Local clips no longer use the native `<video>` + standby swap on Gecko/Android (see section 7).
@@ -201,6 +205,14 @@ decoder sessions competing**, plus the old local loop mechanism.
 - A 250–370 ms `lg=...@0.033` gap sometimes appears on the **first MSE frame** in debug mode; it
   matches a dropped count of 0–1 and `discardFps=0`, and debug `console.log` per MSE append makes
   it heavier. Don't chase it as playback stutter.
+- **Other Stash plugins inflate page work indirectly.** `configuration { plugins }` returns
+  settings for every installed plugin, **including disabled ones**. A stale ~300 KB
+  `stashui.autoBackup` string in `config.yml` made every `configuration { plugins }` response
+  ~408 KB; ~10–12 plugins queried it during page load (plus periodic polls), so the phone parsed
+  megabytes of JSON on the main thread. Removing the stale setting shrank the response to ~49 KB
+  and made 50 fps scene 2766 cadence match the debug/plugins-off runs. Keep plugin settings small,
+  and inspect plugin traffic with temporary nginx `$request_body` logging when a page feels heavy.
+  Disabled plugins' stale settings are still shipped by Stash.
 - Test harness with adb (Windows `C:\adb\adb.exe` or on PATH):
   - Close all tabs or old player tabs pollute the decoder log. `am force-stop` restores old tabs on
     next launch; use the tabs UI to close extras. Launched `gallery=` URLs should show tab count 1.

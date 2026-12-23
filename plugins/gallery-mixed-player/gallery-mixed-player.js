@@ -3374,12 +3374,19 @@
                 .then(function () {
                   if (cancelled || session.cancelled || !session.video) return;
                   try {
+                    session.seamless = true;
                     attachMseVideo(
                       session,
                       session.video,
                       buffer,
                       function () {
-                        if (!session.cancelled) setVideoLoading(false);
+                        if (session.cancelled) return;
+                        // Only hand the MSE blob URL to the play effect once the initial
+                        // segments are appended. Publishing it earlier let the browser start
+                        // on the first decoded frame and then stall waiting for the rest of
+                        // the start-up appends (seen as lg=...@0.033 on swipes).
+                        setExternalVideoSrc({ key: mediaSrc, url: session.url });
+                        setVideoLoading(false);
                       },
                       function (message) {
                         if (session.cancelled) return;
@@ -3390,9 +3397,6 @@
                         setVideoLoading(false);
                       }
                     );
-                    session.seamless = true;
-                    setExternalVideoSrc({ key: mediaSrc, url: session.url });
-                    setVideoLoading(false);
                   } catch (err) {
                     if (session.objectUrl) {
                       try {
