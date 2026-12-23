@@ -213,7 +213,7 @@ def follow_download(agent, job):
     return job
 
 
-def run_mode(mode, agent, settings, as_task=False, args=None):
+def run_mode(mode, agent, settings, as_task=False, args=None, plugin_input=None):
     """as_task: started from the Stash task queue. Only then write results to the Stash log,
     so UI and Stashfeed polling via runPluginOperation do not flood it."""
     if mode == "health":
@@ -351,6 +351,37 @@ def run_mode(mode, agent, settings, as_task=False, args=None):
             )
         return result
 
+    if mode == "climax_session":
+        # Server-side RPC to Climax (no browser CORS restrictions). Reads the Climax Bridge URL/token
+        # from Stash plugin settings and calls session_start / session_stop.
+        action = str((args or {}).get("action") or "stop").strip().lower()
+        cmd = "session_stop" if action in ("stop", "end") else "session_start"
+        plugins = {}
+        try:
+            data = stash_graphql(plugin_input or {}, "query { configuration { plugins } }")
+            plugins = (data.get("configuration") or {}).get("plugins") or {}
+        except Exception:
+            plugins = {}
+        climax = plugins.get("climax-bridge") or {}
+        base = str(climax.get("s3ClimaxUrl") or "http://localhost:9998").strip().rstrip("/")
+        token = str(climax.get("s4ClimaxToken") or "").strip()
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["X-Climax-Token"] = token
+        request = urllib.request.Request(
+            base + "/rpc",
+            data=json.dumps({"cmd": cmd, "args": {}}).encode(),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=8) as response:
+                payload = response.read()
+            log_info(f"Climax {cmd} via {base}")
+            return json.loads(payload) if payload else {}
+        except Exception as exc:
+            raise RuntimeError(f"Climax RPC failed at {base}: {exc}") from None
+
     if mode == "options":
         return agent.request("/api/options")
 
@@ -420,7 +451,7 @@ def main():
     mode = sys.argv[1] if as_task else args.get("mode") or "health"
 
     settings = get_settings(plugin_input)
-    result = run_mode(mode, Agent(settings), settings, as_task, args)
+    result = run_mode(mode, Agent(settings), settings, as_task, args, plugin_input)
     print(json.dumps({"output": result}))
 
 

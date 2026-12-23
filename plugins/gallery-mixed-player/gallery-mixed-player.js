@@ -336,8 +336,12 @@
     const climaxRef = React.useRef({
       ws: null,
       url: null,
+      httpUrl: null,
       sceneId: null,
       timer: null,
+      startedSession: false,
+      stopRequested: false,
+      hasWebUi: false,
       tabId: "gallery_player_" + Math.random().toString(36).slice(2) + Date.now().toString(36),
     });
 
@@ -364,6 +368,38 @@
       } catch (err) {}
     }, []);
 
+    const sendClimax = React.useCallback(function (message) {
+      const climax = climaxRef.current;
+      if (!climax.ws || climax.ws.readyState !== 1) return false;
+      try {
+        climax.ws.send(JSON.stringify(message));
+        return true;
+      } catch (err) {
+        return false;
+      }
+    }, []);
+
+    const stopClimaxSession = React.useCallback(async function () {
+      const climax = climaxRef.current;
+      if (climax.stopRequested) return;
+      climax.stopRequested = true;
+      // Preferred: ask the Stash plugin backend to call Climax's local RPC (avoids browser CORS).
+      for (const pluginId of ["reddit-stash-agent-custom", "reddit-stash-agent"]) {
+        try {
+          await runPluginOperation(pluginId, { mode: "climax_session", action: "stop" });
+          return;
+        } catch (err) {
+          // try the next plugin id / fallback
+        }
+      }
+      // Fallback: Climax Bridge's WebSocket stop flow.
+      if (climax.hasWebUi && climax.httpUrl) {
+        window.open(climax.httpUrl + "/dashboard?wrapup=1", "_blank", "noopener");
+      } else {
+        sendClimax({ type: "request_stop" });
+      }
+    }, [sendClimax]);
+
     // Report scene playback from the gallery player to Climax Bridge's WebSocket endpoint
     // so Climax sessions/stats include videos watched inside Gallery Mixed Player.
     React.useEffect(
@@ -382,7 +418,20 @@
           }
           climax.ws = ws;
           ws.addEventListener("open", function () {
+            if (!climax.startedSession && !climax.stopRequested) {
+              // One Climax session starts when Gallery Player opens and runs until an O is logged.
+              climax.startedSession = true;
+              try {
+                ws.send(JSON.stringify({ type: "start_session" }));
+              } catch (err) {}
+            }
             if (climax.sceneId) sendClimaxHeartbeat();
+          });
+          ws.addEventListener("message", function (event) {
+            try {
+              const msg = JSON.parse(event.data);
+              if (msg.type === "hello") climax.hasWebUi = !!msg.web_ui;
+            } catch (err) {}
           });
           ws.addEventListener("close", function () {
             if (climax.ws === ws) climax.ws = null;
@@ -401,6 +450,7 @@
               .trim()
               .replace(/\/+$/, "");
             const token = String(cfg.s4ClimaxToken || "").trim();
+            climaxRef.current.httpUrl = base;
             climaxRef.current.url =
               base.replace(/^http/i, "ws") + "/ws" + (token ? "?token=" + encodeURIComponent(token) : "");
             connect();
@@ -426,6 +476,39 @@
         };
       },
       [sendClimaxHeartbeat]
+    );
+
+    // Detect O increments (sceneAddO / imageIncrementO) from this tab and end the session.
+    React.useEffect(
+      function () {
+        const originalFetch = window.fetch.bind(window);
+        window.fetch = function (input, init) {
+          const promise = originalFetch(input, init);
+          try {
+            const url = typeof input === "string" ? input : input && input.url;
+            const method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
+            const body = init && typeof init.body === "string" ? init.body : "";
+            if (
+              url &&
+              String(url).indexOf("/graphql") !== -1 &&
+              method === "POST" &&
+              /"(sceneAddO|imageIncrementO)"/.test(body)
+            ) {
+              promise.then(
+                function () {
+                  stopClimaxSession();
+                },
+                function () {}
+              );
+            }
+          } catch (err) {}
+          return promise;
+        };
+        return function () {
+          window.fetch = originalFetch;
+        };
+      },
+      [stopClimaxSession]
     );
     const videoBlobCacheRef = React.useRef(new Map());
     const videoPrefetchRef = React.useRef(new Map());
@@ -1105,7 +1188,9 @@
       if (document.fullscreenElement) {
         document.exitFullscreen().catch(function () {});
       }
-      window.location.href = "/galleries";
+      stopClimaxSession().finally(function () {
+        window.location.href = "/galleries";
+      });
     }
 
     function changePreloadCount(event) {
