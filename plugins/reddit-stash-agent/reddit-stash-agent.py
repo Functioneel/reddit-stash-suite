@@ -337,7 +337,7 @@ def push_scheduler_settings(agent, settings):
         interval = float(interval)
     except (TypeError, ValueError):
         interval = 0
-    body = {"enabled": bool(settings.get("enabled", False)), "interval_hours": interval if interval > 0 else 6.0}
+    body = {"enabled": bool(settings.get("enabled", False)), "interval_hours": interval if interval > 0 else 1.0}
     return agent.request("/api/config", method="PUT", body=body)
 
 

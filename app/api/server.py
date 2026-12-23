@@ -61,7 +61,7 @@ DOWNLOAD_WAIT_SECONDS = 30 * 60
 
 class SchedulerConfig(BaseModel):
     enabled: bool = False
-    interval_hours: float = Field(default=6, gt=0)
+    interval_hours: float = Field(default=1, gt=0)
 
 
 class CookiesRequest(BaseModel):
@@ -148,7 +148,7 @@ def list_sources(manual_only=True):
 
 
 def load_scheduler_config():
-    data = {"enabled": False, "interval_hours": 6.0}
+    data = {"enabled": False, "interval_hours": 1.0}
     try:
         with open(SCHEDULER_CONFIG_FILE) as f:
             data.update(json.load(f))

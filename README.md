@@ -164,7 +164,7 @@ The plugin needs `python3` on the Stash host; the official Stash Docker image ha
 | Agent URL | `agent_url` | e.g. `http://192.168.1.10:8787` (as seen from the Stash server) |
 | Agent API token | `agent_token` | the `AGENT_TOKEN` of the agent |
 | Automatic sync enabled | `enabled` | turn the agent's schedule on or off |
-| Sync interval in hours | `interval_hours` | default 6 |
+| Sync interval in hours | `interval_hours` | default 1 (every hour) |
 
 After changing `enabled` or `interval_hours`, run the task **Apply Scheduler Settings**, or click
 "Apply scheduler settings" on the plugin page. The schedule lives in the agent, so it also runs while Stash is closed.
@@ -227,7 +227,7 @@ They are safe to poll; `status` is read-only.
   "progress": 0.286,                  // 0..1
   "summary": {"sources": 12, "posts_new": 4},
   "log_file": "/logs/runs/20261024T200000Z-api.log",
-  "scheduler": {"enabled": true, "interval_hours": 6.0, "next_run_at": "2026-10-25T02:00:00+00:00"},
+  "scheduler": {"enabled": true, "interval_hours": 1.0, "next_run_at": "2026-10-25T02:00:00+00:00"},
   "reddit_cookies": {"file": "/config/reddit-cookies.json", "present": true,
                      "expires_at": "2027-01-21T10:00:00+00:00", "expired": false, "days_left": 88},
   "last_download": {"id": "3f2a9c1b7d4e", "status": "success", "...": "job as below, without log"},

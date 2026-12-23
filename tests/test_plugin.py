@@ -80,7 +80,7 @@ def test_status_is_read_only():
 def test_config_defaults_interval():
     agent = FakeAgent([{}])
     result = plugin.run_mode("config", agent, {"enabled": True, "interval_hours": 0})
-    assert result["interval_hours"] == 6.0
+    assert result["interval_hours"] == 1.0
 
 
 def test_agent_requires_url():

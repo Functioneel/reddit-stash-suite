@@ -18,7 +18,7 @@ settings:
     type: BOOLEAN
   interval_hours:
     displayName: Sync interval in hours
-    description: Default 6.
+    description: Default 1 (every hour).
     type: NUMBER
 
 ui:
