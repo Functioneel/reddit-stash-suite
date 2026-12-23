@@ -216,11 +216,12 @@ def save_cookies(cookies, path):
     with os.fdopen(fd, "w") as f:
         f.write(content)
     # Keep the file owned like its folder, so the host user can still read it (the container runs as root).
-    try:
-        st = os.stat(directory)
-        os.chown(temp_file, st.st_uid, st.st_gid)
-    except OSError:
-        pass
+    if hasattr(os, "chown"):
+        try:
+            st = os.stat(directory)
+            os.chown(temp_file, st.st_uid, st.st_gid)
+        except OSError:
+            pass
     os.replace(temp_file, path)
 
 

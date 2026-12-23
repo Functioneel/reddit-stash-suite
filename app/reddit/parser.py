@@ -28,9 +28,7 @@ def parse_reddit_urls(urls):
 PREFIX_PATTERN = re.compile(r"^/?(?:(r)|(u|user))/([A-Za-z0-9_-]+)/?$", re.IGNORECASE)
 MENTION_PATTERN = re.compile(r"^@([A-Za-z0-9_-]+)$")
 BARE_NAME_PATTERN = re.compile(r"^/?([A-Za-z0-9_-]+)/?$")
-MULTI_URL_PATTERN = re.compile(
-    r"reddit\.com/(?:u|user)/([A-Za-z0-9_-]+)/m/([A-Za-z0-9_-]+)", re.IGNORECASE
-)
+MULTI_URL_PATTERN = re.compile(r"reddit\.com/(?:u|user)/([A-Za-z0-9_-]+)/m/([A-Za-z0-9_-]+)", re.IGNORECASE)
 MULTI_SHORT_PATTERN = re.compile(r"^/?m/([A-Za-z0-9_-]+)/([A-Za-z0-9_-]+)/?$", re.IGNORECASE)
 
 
@@ -49,11 +47,15 @@ def parse_source_input(text):
     if match:
         owner, name = match.group(1).lower(), match.group(2)
         if owner == "me":
-            raise ValueError("Use the full multireddit URL with your username: https://www.reddit.com/user/USERNAME/m/NAME/")
+            raise ValueError(
+                "Use the full multireddit URL with your username: https://www.reddit.com/user/USERNAME/m/NAME/"
+            )
         return "multireddit", f"{owner}/{name}"
 
     if re.search(r"reddit\.com/me/m/", value, re.IGNORECASE):
-        raise ValueError("Use the full multireddit URL with your username: https://www.reddit.com/user/USERNAME/m/NAME/")
+        raise ValueError(
+            "Use the full multireddit URL with your username: https://www.reddit.com/user/USERNAME/m/NAME/"
+        )
 
     source = parse_reddit_url(value)
     if source:

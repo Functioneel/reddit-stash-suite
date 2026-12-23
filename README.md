@@ -292,6 +292,32 @@ Job:
 | `stash_error` | Stash was not reachable or rejected a request |
 | `internal` | unexpected error, see the agent log |
 
+## Performance and resource use
+
+- **Agent scans skip expensive Stash generation.** `metadataScan` requests disable previews, sprites,
+  image previews and phashes (covers/thumbnails stay on); `metadataGenerate` creates covers only.
+  Previews can still be generated manually in Stash when wanted.
+- **Batched Stash GraphQL.** Gallery create/update, image updates, performer links, placeholder scenes,
+  retention deletions and O Count / performer reads use aliased GraphQL batches instead of one HTTP
+  request per item. Only the fields each step needs are selected.
+- **Incremental source scans.** A sorted-new listing stops paging once it reaches a known post (full
+  candidate window is kept only for weighted multireddits). Placeholder galleries refresh only new or
+  changed posts.
+- **Short database work.** Gallery sync no longer holds one long ORM transaction across Stash calls;
+  targeted `UPDATE`s tolerate rows removed by a parallel post download/retention. SQLite uses WAL,
+  `synchronous=NORMAL` and indexes on the hot lookup columns.
+- **Downloads.** Default `download_workers` is 6 (clamped 1-8; override with `DOWNLOAD_WORKERS` in
+  `.env`). Permanent gallery-dl failures (`NotFoundError`, 404, deleted/no media) are not retried five
+  times.
+- **Download jobs** live in a small SQLite database (`post-downloads.db`, legacy
+  `post-downloads.json` migrated automatically) with append-only log rows, instead of rewriting one
+  JSON file for every printed line.
+- **Plugin page / player.** The page polls one `/api/dashboard` operation, slows down when idle and
+  pauses while the tab is hidden. The Python plugin reuses a keep-alive HTTP connection to the agent
+  and skips agent settings for Climax-only operations. Gallery Mixed Player fetches a gallery and its
+  images in one GraphQL query, bounds video/image/blob caches, uses thumbnails for upcoming items and
+  lazily decompresses MP4Box.js only when external video MSE playback starts.
+
 ## Agent HTTP API
 
 Everything except `/api/health` needs `Authorization: Bearer <AGENT_TOKEN>` when a token is set.
@@ -300,6 +326,7 @@ Everything except `/api/health` needs `Authorization: Bearer <AGENT_TOKEN>` when
 |---|---|---|
 | GET | `/api/health` | liveness, version |
 | GET | `/api/status` | status as above |
+| GET | `/api/dashboard?downloads=20` | `status` + recent download jobs in one request (used by the Stash plugin page) |
 | GET / PUT | `/api/config` | schedule, body `{enabled, interval_hours}` |
 | POST | `/api/sync` | start a sync (202; 409 if one is running) |
 | POST | `/api/sync/cancel` | cancel it (202; 409 if none) |

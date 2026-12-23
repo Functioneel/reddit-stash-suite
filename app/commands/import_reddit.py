@@ -21,7 +21,7 @@ def media_kind(path):
     return None
 
 
-def wait_for_paths(map_loader, expected_paths, label, attempts=10, interval=0.5):
+def wait_for_paths(map_loader, expected_paths, label, attempts=8, interval=0.5):
     """Stash may still be processing files after the scan job ends; retry with short backoff."""
     object_map = {}
     for attempt in range(1, attempts + 1):
@@ -35,11 +35,20 @@ def wait_for_paths(map_loader, expected_paths, label, attempts=10, interval=0.5)
     return object_map
 
 
+def _parent_directories(files):
+    directories = set()
+    for file in files:
+        directory = os.path.dirname(os.path.abspath(file.path))
+        if directory:
+            directories.add(directory)
+    return sorted(directories)
+
+
 def import_files(stash, db, files, scan_paths, lookup_root):
     """Scan scan_paths in Stash and store the scene/image IDs of files (DownloadedFile rows).
 
-    lookup_root limits the Stash queries that find the new objects. Commits the session.
-    Returns counts and the scene IDs that still need covers/previews.
+    lookup_root is kept for API compatibility; the lookup itself is limited to the directories of
+    the imported files. Commits the session. Returns counts and scene IDs needing cover generation.
     """
     linked_scenes = linked_images = missing = ignored = 0
     generate_ids = []
@@ -64,7 +73,9 @@ def import_files(stash, db, files, scan_paths, lookup_root):
         print(f"Stash scan job {job_id}: {status}")
 
     if images:
-        image_map = wait_for_paths(lambda: stash.get_image_file_map(lookup_root), {f.path for f in images}, "Images")
+        image_dirs = _parent_directories(images)
+        expected = {f.path for f in images}
+        image_map = wait_for_paths(lambda: stash.get_image_file_map(directories=image_dirs), expected, "Images")
         for file in images:
             image_id = image_map.get(file.path)
             if not image_id:
@@ -76,7 +87,9 @@ def import_files(stash, db, files, scan_paths, lookup_root):
             linked_images += 1
 
     if videos:
-        scene_map = wait_for_paths(lambda: stash.get_scene_file_map(lookup_root), {f.path for f in videos}, "Scenes")
+        scene_dirs = _parent_directories(videos)
+        expected = {f.path for f in videos}
+        scene_map = wait_for_paths(lambda: stash.get_scene_file_map(directories=scene_dirs), expected, "Scenes")
         for file in videos:
             scene_id = scene_map.get(file.path)
             if not scene_id:
@@ -113,7 +126,8 @@ def run(config):
         if not files:
             return {"scenes_linked": 0, "images_linked": 0, "import_missing": 0}
 
-        result = import_files(stash, db, files, [root], root)
+        scan_paths = _parent_directories(files) or [root]
+        result = import_files(stash, db, files, scan_paths, root)
 
     except Exception:
         db.rollback()
@@ -124,7 +138,7 @@ def run(config):
     generate_ids = result.pop("generate_ids")
     if generate_ids:
         job_id = stash.generate_scene_media(generate_ids)
-        print(f"Started cover/preview generation for {len(set(generate_ids))} scenes (job {job_id})")
+        print(f"Started cover generation for {len(set(generate_ids))} scenes (job {job_id})")
 
     print(
         f"Scenes linked: {result['scenes_linked']}, images linked: {result['images_linked']}, "

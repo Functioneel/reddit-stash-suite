@@ -15,9 +15,11 @@ def gallery_messages(*filenames):
 
 
 def test_numbered_path():
+    import os
+
     positions = {"zzz": 1, "aaa": 2}
-    assert fix_gallery_order.numbered_path("/d/gal123 aaa.jpg", positions) == "/d/gal123 02 aaa.jpg"
-    assert fix_gallery_order.numbered_path("/d/gal123 zzz.jpg", positions) == "/d/gal123 01 zzz.jpg"
+    assert fix_gallery_order.numbered_path("/d/gal123 aaa.jpg", positions) == os.path.join("/d", "gal123 02 aaa.jpg")
+    assert fix_gallery_order.numbered_path("/d/gal123 zzz.jpg", positions) == os.path.join("/d", "gal123 01 zzz.jpg")
     assert fix_gallery_order.numbered_path("/d/gal123 01 zzz.jpg", positions) is None  # already numbered
     assert fix_gallery_order.numbered_path("/d/gal123 other.jpg", positions) is None  # not in the gallery
 
@@ -69,8 +71,10 @@ def test_run_renames_gallery_files_in_reddit_order(tmp_path, monkeypatch):
     assert sorted(p.name for p in folder.iterdir()) == ["gal123 01 zzz.jpg", "gal123 02 mmm.jpg", "gal123 03 aaa.jpg"]
     assert stash.scans == [[str(folder)]]
 
+    import os
+
     db = SessionLocal()
-    assert sorted(r.path.rsplit("/", 1)[1] for r in db.query(DownloadedFile).all() if "gal123" in r.path) == [
+    assert sorted(os.path.basename(r.path) for r in db.query(DownloadedFile).all() if "gal123" in r.path) == [
         "gal123 01 zzz.jpg",
         "gal123 02 mmm.jpg",
         "gal123 03 aaa.jpg",

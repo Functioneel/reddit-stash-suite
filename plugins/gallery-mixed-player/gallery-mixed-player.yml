@@ -11,7 +11,7 @@ ui:
       - "https://*.redgifs.com"
       - "https://redgifs.com"
   javascript:
-    - mp4box.all.iife.js
+    - mp4box.gzip.js
     - gallery-mixed-player.js
   css:
     - gallery-mixed-player.css

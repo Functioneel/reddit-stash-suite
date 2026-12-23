@@ -153,3 +153,52 @@ def test_userscript_is_served_prefilled(client):
     assert "__AGENT_URL__" not in script and "__VERSION__" not in script
     assert 'const DEFAULT_AGENT_URL = "http://testserver";' in script
     assert "test-token" not in script
+
+
+def test_dashboard_combines_status_and_downloads(client, monkeypatch):
+    monkeypatch.setattr(
+        server.post_downloads,
+        "list_jobs",
+        lambda limit=20: [{"id": "j1", "url": "https://redd.it/a", "status": "success", "log": []}],
+    )
+    assert client.get("/api/dashboard").status_code == 401
+    response = client.get("/api/dashboard?downloads=5", headers=AUTH)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"]["version"] == server.__version__
+    assert body["downloads"][0]["id"] == "j1"
+    assert client.get("/api/dashboard?downloads=0", headers=AUTH).status_code == 422
+
+
+def test_check_sources_creates_placeholders_only_for_new_and_changed_posts(client, monkeypatch):
+    new_post = {"reddit_id": "t3_new", "url": "u1", "title": "new", "media_urls": []}
+    changed_post = {"reddit_id": "t3_changed", "url": "u2", "title": "changed", "media_urls": ["m"]}
+    recorded = []
+    monkeypatch.setattr(server.post_downloads, "ensure_db", lambda config: None)
+    monkeypatch.setattr(
+        server.source_scan,
+        "scan_sources",
+        lambda config, manual_only=False: {
+            "sources_scanned": 1,
+            "sources_failed": 0,
+            "posts_new": 1,
+            "posts_known": 5,
+            "new_urls": ["u1"],
+            "new_posts": [new_post],
+            "updated_posts": [changed_post],
+        },
+    )
+    monkeypatch.setattr(server.retention, "run", lambda config, dry_run=False: {"posts_deleted": 0})
+    monkeypatch.setattr(
+        server.placeholders,
+        "create_placeholder_galleries",
+        lambda config, posts: recorded.extend(posts) or {"placeholder_galleries_created": 1},
+    )
+    monkeypatch.setattr(server.placeholders, "pending_posts", lambda: [])
+    monkeypatch.setattr(server.ui_settings, "external_media_only", lambda: True)
+
+    response = client.post("/api/sources/check", json={"all": False}, headers=AUTH)
+    assert response.status_code == 200
+    assert [p["reddit_id"] for p in recorded] == ["t3_new", "t3_changed"]
+    assert "updated_posts" not in response.json()
+    assert response.json()["external_media_only"] is True

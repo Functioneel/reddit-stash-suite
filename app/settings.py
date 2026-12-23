@@ -33,8 +33,8 @@ DEFAULTS = {
     },
     "agent": {
         "token": "",
-        # How many single-post downloads run at the same time.
-        "download_workers": 3,
+        # How many single-post / bulk downloads run at the same time.
+        "download_workers": 6,
     },
     "retention": {
         # Keep the newest N downloaded Reddit posts; older ones are deleted unless marked
@@ -53,6 +53,7 @@ ENV_OVERRIDES = {
     "DOWNLOADS_ROOT": ("downloads", "root"),
     "DATABASE_PATH": ("database", "path"),
     "REDDIT_COOKIES": ("reddit", "cookies"),
+    "DOWNLOAD_WORKERS": ("agent", "download_workers"),
 }
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
@@ -87,4 +88,9 @@ def load_config(path=None):
 
     config["stash"]["url"] = str(config["stash"]["url"]).rstrip("/")
     config["downloads"]["root"] = os.path.normpath(config["downloads"]["root"])
+    try:
+        workers = int((config.get("agent") or {}).get("download_workers") or 6)
+    except (TypeError, ValueError):
+        workers = 6
+    config.setdefault("agent", {})["download_workers"] = max(1, min(workers, 8))
     return config

@@ -48,27 +48,45 @@ class FakeStash:
     def wait_for_job(self, job_id):
         return "FINISHED"
 
-    def get_image_file_map(self, root):
+    def get_image_file_map(self, root=None, directories=None):
         return {str(self.root / "reddit" / "pics" / f"abc123 {n}.jpg"): str(10 + n) for n in (1, 2)}
 
-    def get_scene_file_map(self, root):
+    def get_scene_file_map(self, root=None, directories=None):
         return {}
 
-    def generate_scene_media(self, ids):
+    def generate_scene_media(self, ids, previews=False):
         return None
 
-    def find_gallery_by_url(self, url):
+    def find_gallery_by_url(self, url, light=False):
         return self.galleries.get(url)
 
-    def create_gallery(self, title, url):
-        self.galleries[url] = {"id": "99", "title": title, "urls": [url], "performers": []}
+    def create_gallery(self, title, url, extra_urls=None, photographer=None, performer_ids=None):
+        self.created_performer_ids = list(performer_ids or [])
+        self.galleries[url] = {
+            "id": "99",
+            "title": title,
+            "urls": [url],
+            "photographer": photographer,
+            "performers": [{"id": pid} for pid in performer_ids or []],
+        }
         return "99"
 
     def add_gallery_images(self, gallery_id, image_ids):
         self.gallery_images = (gallery_id, image_ids)
 
-    def add_performer(self, kind, object_id, performer_id):
+    def add_performer(self, kind, object_id, performer_id, existing=None):
         self.performer_links.append((kind, str(object_id), performer_id))
+        return "added"
+
+    def update_gallery_photographer(self, gallery_id, photographer):
+        self.galleries_by_id = getattr(self, "galleries_by_id", {})
+        self.galleries_by_id[str(gallery_id)] = photographer
+
+    def update_image_photographer(self, image_id, photographer):
+        self.image_photographers = getattr(self, "image_photographers", {})
+        self.image_photographers[str(image_id)] = photographer
+
+    def add_tag(self, kind, object_id, tag_id, existing=None):
         return "added"
 
 
@@ -125,8 +143,9 @@ def test_download_post_imports_and_links(env):
     assert result["gallery_id"] == "99"
     assert result["performer_id"] == "7"
     assert stash.gallery_images == ("99", ["11", "12"])
-    assert ("gallery", "99", "7") in stash.performer_links
+    assert stash.created_performer_ids == ["7"]
     assert ("image", "11", "7") in stash.performer_links
+    assert ("image", "12", "7") in stash.performer_links
 
     db = SessionLocal()
     post = db.query(RedditPost).filter_by(reddit_id="t3_abc123").one()

@@ -17,6 +17,17 @@ GALLERY_DL_COOKIES = os.path.join(DATA_DIR, "gallery-dl-cookies.txt")
 # do not count it as an attempt, and stop the step when it keeps happening.
 BLOCK_MARKERS = ("blocked by network security", "too many requests", "403 forbidden", "429")
 MAX_CONSECUTIVE_BLOCKS = 3
+# Permanent gallery-dl failures: retrying the same post cannot succeed without user action.
+PERMANENT_MARKERS = (
+    "notfounderror",
+    "404 not found",
+    "http error 404",
+    "not found",
+    "has been deleted",
+    "deleted by",
+    "no results",
+    "unsupported url",
+)
 
 # "{id} {num} {filename}": the post ID first (the import matches files to posts by it), then the
 # position inside a gallery post, so Stash shows gallery images in Reddit's order. Single-media posts
@@ -41,6 +52,12 @@ def short_error(output):
         if line:
             return line[:300]
     return f"exit {output.returncode}"
+
+
+def is_permanent_failure(output):
+    """True when gallery-dl says the post/media is gone or unsupported (do not retry)."""
+    text = f"{output.stderr}\n{output.stdout}".lower()
+    return any(marker in text for marker in PERMANENT_MARKERS)
 
 
 def extract_downloaded_paths(stdout, download_root):
@@ -141,7 +158,7 @@ def run(config):
 
     download_root = config["downloads"]["root"]
     max_attempts = int(config["downloads"].get("max_attempts") or 5)
-    workers = int((config.get("agent") or {}).get("download_workers") or 3)
+    workers = int((config.get("agent") or {}).get("download_workers") or 6)
     workers = max(1, min(workers, 8))
 
     options = gallery_dl_options(config)
@@ -199,6 +216,8 @@ def run(config):
             if output.returncode != 0:
                 post.last_error = short_error(output)
                 failed += 1
+                if is_permanent_failure(output):
+                    post.download_attempts = max_attempts
                 db.commit()
                 print(f"DOWNLOAD FAILED (exit {output.returncode}, attempt {post.download_attempts}): {post.title}")
                 print(post.last_error)
@@ -207,9 +226,10 @@ def run(config):
             paths = extract_downloaded_paths(output.stdout, download_root)
             if not paths:
                 post.last_error = "no media files found"
+                post.download_attempts = max_attempts
                 empty += 1
                 db.commit()
-                print(f"NO MEDIA FILES (attempt {post.download_attempts}): {post.title}")
+                print(f"NO MEDIA FILES (attempt {post.download_attempts}, permanent): {post.title}")
                 return
 
             new_rows = 0

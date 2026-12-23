@@ -7,6 +7,21 @@ class StashError(Exception):
     pass
 
 
+# Reddit media is mostly small clips and images; generating slow previews, sprites and phashes for
+# every downloaded item saturates the Stash host. Thumbnails/covers are cheap and keep the UI usable.
+DEFAULT_SCAN_OPTIONS = {
+    "rescan": False,
+    "scanGenerateCovers": True,
+    "scanGeneratePreviews": False,
+    "scanGenerateImagePreviews": False,
+    "scanGenerateSprites": False,
+    "scanGeneratePhashes": False,
+    "scanGenerateImagePhashes": False,
+    "scanGenerateThumbnails": True,
+    "scanGenerateClipPreviews": False,
+}
+
+
 class StashClient:
     def __init__(self, url, api_key, timeout=60):
         self.url = url.rstrip("/")
@@ -21,7 +36,8 @@ class StashClient:
     def from_config(cls, config):
         return cls(config["stash"]["url"], config["stash"]["api_key"])
 
-    def query(self, query, variables=None):
+    def _post_raw(self, query, variables=None):
+        """POST one GraphQL document and return the decoded JSON without raising on GraphQL errors."""
         try:
             response = self.session.post(
                 self.endpoint,
@@ -41,12 +57,125 @@ class StashClient:
                 f"Stash returned HTTP {response.status_code} without JSON: {response.text[:200]}"
             ) from None
 
+        if not isinstance(result, dict):
+            raise StashError(f"Stash returned an unexpected GraphQL response: {str(result)[:200]}")
+        if response.status_code >= 400 and not result.get("errors"):
+            raise StashError(f"Stash returned HTTP {response.status_code}: {response.text[:200]}")
+        return result
+
+    def query(self, query, variables=None):
+        result = self._post_raw(query, variables)
         if result.get("errors"):
             messages = "; ".join(error.get("message", str(error)) for error in result["errors"])
             raise StashError(f"GraphQL error: {messages}")
-
-        response.raise_for_status()
+        if "data" not in result:
+            raise StashError("GraphQL response has no data")
         return result["data"]
+
+    def mutate_batch(self, operations, chunk_size=50):
+        """Run input-object mutations in aliased GraphQL batches.
+
+        Each operation is {"field": "imageUpdate", "input_type": "ImageUpdateInput", "input": {...}}
+        and optionally "select" (default "id"). Returns one {"ok": bool, "data": ..., "error": ...}
+        per operation, in order. Transport/protocol failures raise StashError; per-operation
+        GraphQL errors are reported on the matching result entry.
+        """
+        results = []
+        if not operations:
+            return results
+        chunk_size = max(1, int(chunk_size))
+        for start in range(0, len(operations), chunk_size):
+            chunk = operations[start : start + chunk_size]
+            var_defs = []
+            fields = []
+            variables = {}
+            aliases = []
+            for index, operation in enumerate(chunk):
+                alias = f"op{index}"
+                aliases.append((alias, operation))
+                var_defs.append(f"${alias}: {operation['input_type']}!")
+                if "select" in operation and operation["select"] is None:
+                    fields.append(f"{alias}: {operation['field']}(input: ${alias})")
+                else:
+                    select = operation.get("select") or "id"
+                    fields.append(f"{alias}: {operation['field']}(input: ${alias}) {{ {select} }}")
+                variables[alias] = operation["input"]
+            document = "mutation Batch(" + ", ".join(var_defs) + ") { " + " ".join(fields) + " }"
+            result = self._post_raw(document, variables)
+            data = result.get("data") or {}
+            errors = result.get("errors") or []
+            by_alias = {}
+            global_errors = []
+            for error in errors:
+                path = error.get("path") or []
+                message = error.get("message", str(error))
+                if path:
+                    by_alias.setdefault(str(path[0]), []).append(message)
+                else:
+                    global_errors.append(message)
+            chunk_results = []
+            for alias, _operation in aliases:
+                if alias in by_alias:
+                    chunk_results.append({"ok": False, "error": "; ".join(by_alias[alias])})
+                elif global_errors:
+                    chunk_results.append({"ok": False, "error": "; ".join(global_errors)})
+                elif alias in data and data[alias] is not None:
+                    value = data[alias]
+                    if value is False:
+                        chunk_results.append({"ok": False, "data": value, "error": "mutation returned false"})
+                    else:
+                        chunk_results.append({"ok": True, "data": value})
+                else:
+                    chunk_results.append({"ok": False, "error": "empty GraphQL response"})
+            # A failed field can prevent later aliases in the same mutation document from running.
+            # Retry those skipped aliases one-by-one so a single bad object does not hide the
+            # outcome of other objects in the batch.
+            for index, result in enumerate(chunk_results):
+                if not result["ok"] and result["error"] == "empty GraphQL response" and len(chunk) > 1:
+                    chunk_results[index] = self.mutate_batch([chunk[index]], chunk_size=1)[0]
+            results.extend(chunk_results)
+        return results
+
+    def _batched_object_query(self, kind, object_ids, fields, chunk_size=100):
+        """{id: selected fields dict or None} for scenes/images using aliased queries."""
+        ids = sorted({str(object_id) for object_id in object_ids if object_id is not None})
+        if not ids:
+            return {}
+        find, _, _ = self._OBJECTS[kind]
+        result = {}
+        chunk_size = max(1, int(chunk_size))
+        for start in range(0, len(ids), chunk_size):
+            chunk = ids[start : start + chunk_size]
+            var_defs = []
+            fields_list = []
+            variables = {}
+            for index, object_id in enumerate(chunk):
+                alias = f"op{index}"
+                var_defs.append(f"${alias}: ID!")
+                fields_list.append(f"{alias}: {find}(id: ${alias}) {{ {fields} }}")
+                variables[alias] = object_id
+            document = "query Objects(" + ", ".join(var_defs) + ") { " + " ".join(fields_list) + " }"
+            payload = self._post_raw(document, variables)
+            if payload.get("errors"):
+                messages = "; ".join(error.get("message", str(error)) for error in payload["errors"])
+                raise StashError(f"GraphQL error: {messages}")
+            data = payload.get("data") or {}
+            for index, object_id in enumerate(chunk):
+                result[object_id] = data.get(f"op{index}")
+        return result
+
+    def get_o_counters(self, kind, object_ids, chunk_size=100):
+        """{id: o_counter or None} for scenes/images using aliased queries instead of one call each."""
+        found = self._batched_object_query(kind, object_ids, "id o_counter", chunk_size)
+        return {object_id: None if obj is None else int(obj.get("o_counter") or 0) for object_id, obj in found.items()}
+
+    def get_performer_sets(self, kind, object_ids, chunk_size=100):
+        """{id: set(performer ids) or None if the object no longer exists}."""
+        found = self._batched_object_query(kind, object_ids, "id performers { id }", chunk_size)
+        return {
+            object_id: None if obj is None else {str(performer["id"]) for performer in obj.get("performers") or []}
+            for object_id, obj in found.items()
+        }
 
     # Performers
 
@@ -71,12 +200,20 @@ class StashClient:
 
     # Scans and jobs
 
-    def scan_path(self, path):
-        """Start a scan of one path or a list of paths. Returns the job ID."""
+    def scan_path(self, path, options=None):
+        """Start a scan of one path or a list of paths. Returns the job ID.
+
+        Heavy Stash media generation (slow previews, sprites, phashes) is disabled by default for
+        agent scans; callers can override individual flags through options.
+        """
         paths = [path] if isinstance(path, str) else list(path)
+        payload = dict(DEFAULT_SCAN_OPTIONS)
+        if options:
+            payload.update(options)
+        payload["paths"] = paths
         data = self.query(
             "mutation($input: ScanMetadataInput!) { metadataScan(input: $input) }",
-            {"input": {"paths": paths}},
+            {"input": payload},
         )
         return data["metadataScan"]
 
@@ -102,20 +239,52 @@ class StashClient:
 
         return "TIMEOUT"
 
-    def generate_scene_media(self, scene_ids):
+    def generate_scene_media(self, scene_ids, previews=False):
         scene_ids = sorted({str(scene_id) for scene_id in scene_ids if scene_id is not None})
         if not scene_ids:
             return None
 
         data = self.query(
             "mutation($input: GenerateMetadataInput!) { metadataGenerate(input: $input) }",
-            {"input": {"covers": True, "previews": True, "sceneIDs": scene_ids, "overwrite": False}},
+            {
+                "input": {
+                    "covers": True,
+                    "previews": bool(previews),
+                    "sprites": False,
+                    "phashes": False,
+                    "sceneIDs": scene_ids,
+                    "overwrite": False,
+                }
+            },
         )
         return data["metadataGenerate"]
 
     # Files below the download root
 
-    def get_scene_file_map(self, root):
+    def get_scene_file_map(self, root=None, directories=None):
+        if directories:
+            result = {}
+            unique = sorted({str(directory) for directory in directories if directory})
+            for start in range(0, len(unique), 50):
+                chunk = unique[start : start + 50]
+                var_defs, fields, variables = [], [], {}
+                for index, directory in enumerate(chunk):
+                    alias = f"op{index}"
+                    var_defs.append(f"${alias}: String!")
+                    fields.append(
+                        f"{alias}: findScenes(scene_filter: {{ path: {{ value: ${alias}, modifier: INCLUDES }} }}, "
+                        "filter: { per_page: -1 }) { scenes { id files { path } } }"
+                    )
+                    variables[alias] = directory
+                document = "query SceneFileMaps(" + ", ".join(var_defs) + ") { " + " ".join(fields) + " }"
+                data = self.query(document, variables)
+                for index in range(len(chunk)):
+                    for scene in (data.get(f"op{index}") or {}).get("scenes") or []:
+                        for file in scene.get("files") or []:
+                            if file.get("path"):
+                                result[file["path"]] = scene["id"]
+            return result
+
         data = self.query(
             """
             query($path: String!) {
@@ -131,57 +300,93 @@ class StashClient:
         )
         return {file["path"]: scene["id"] for scene in data["findScenes"]["scenes"] for file in scene["files"]}
 
-    def get_scene_objects(self, root):
+    def get_scene_objects(self, root, mode="full"):
         """Scenes below root with their linked tags/performers (for batch linking without N+1 queries)."""
+        fields = {
+            "full": "id files { path } tags { id } performers { id }",
+            "performers": "id files { path } performers { id }",
+        }.get(mode)
+        if fields is None:
+            raise ValueError(f"Unknown scene fields mode: {mode}")
         data = self.query(
-            """
-            query($path: String!) {
+            f"""
+            query($path: String!) {{
               findScenes(
-                scene_filter: { path: { value: $path, modifier: INCLUDES } }
-                filter: { per_page: -1 }
-              ) {
-                scenes {
-                  id
-                  files { path }
-                  tags { id }
-                  performers { id }
-                }
-              }
-            }
+                scene_filter: {{ path: {{ value: $path, modifier: INCLUDES }} }}
+                filter: {{ per_page: -1 }}
+              ) {{
+                scenes {{ {fields} }}
+              }}
+            }}
             """,
             {"path": root},
         )
         return data["findScenes"]["scenes"]
 
-    def get_images(self, root):
+    def get_images(self, root, mode="full"):
+        visual_files = "visual_files { ... on ImageFile { path } ... on VideoFile { path } }"
+        fields = {
+            "full": f"id photographer galleries {{ id }} tags {{ id }} performers {{ id }} {visual_files}",
+            "gallery_sync": f"id photographer galleries {{ id }} tags {{ id }} {visual_files}",
+            "performers": f"id performers {{ id }} {visual_files}",
+            "reconcile": f"id {visual_files}",
+        }.get(mode)
+        if fields is None:
+            raise ValueError(f"Unknown image fields mode: {mode}")
         data = self.query(
-            """
-            query($path: String!) {
+            f"""
+            query($path: String!) {{
               findImages(
-                image_filter: { path: { value: $path, modifier: INCLUDES } }
-                filter: { per_page: -1 }
-              ) {
-                images {
-                  id
-                  photographer
-                  galleries { id }
-                  tags { id }
-                  performers { id }
-                  visual_files {
-                    ... on ImageFile { path }
-                    ... on VideoFile { path }
-                  }
-                }
-              }
-            }
+                image_filter: {{ path: {{ value: $path, modifier: INCLUDES }} }}
+                filter: {{ per_page: -1 }}
+              ) {{
+                images {{ {fields} }}
+              }}
+            }}
             """,
             {"path": root},
         )
         return data["findImages"]["images"]
 
-    def get_image_file_map(self, root):
+    def get_image_file_map(self, root=None, directories=None):
+        visual_files = "visual_files { ... on ImageFile { path } ... on VideoFile { path } }"
         result = {}
-        for image in self.get_images(root):
+        if directories:
+            unique = sorted({str(directory) for directory in directories if directory})
+            for start in range(0, len(unique), 50):
+                chunk = unique[start : start + 50]
+                var_defs, fields, variables = [], [], {}
+                for index, directory in enumerate(chunk):
+                    alias = f"op{index}"
+                    var_defs.append(f"${alias}: String!")
+                    fields.append(
+                        f"{alias}: findImages(image_filter: {{ path: {{ value: ${alias}, modifier: INCLUDES }} }}, "
+                        f"filter: {{ per_page: -1 }}) {{ images {{ id {visual_files} }} }}"
+                    )
+                    variables[alias] = directory
+                document = "query ImageFileMaps(" + ", ".join(var_defs) + ") { " + " ".join(fields) + " }"
+                data = self.query(document, variables)
+                for index in range(len(chunk)):
+                    for image in (data.get(f"op{index}") or {}).get("images") or []:
+                        for visual_file in image.get("visual_files") or []:
+                            if visual_file.get("path"):
+                                result[visual_file["path"]] = image["id"]
+            return result
+
+        data = self.query(
+            f"""
+            query($path: String!) {{
+              findImages(
+                image_filter: {{ path: {{ value: $path, modifier: INCLUDES }} }}
+                filter: {{ per_page: -1 }}
+              ) {{
+                images {{ id {visual_files} }}
+              }}
+            }}
+            """,
+            {"path": root},
+        )
+        for image in data["findImages"]["images"]:
             for visual_file in image.get("visual_files") or []:
                 if visual_file.get("path"):
                     result[visual_file["path"]] = image["id"]
@@ -189,17 +394,26 @@ class StashClient:
 
     # Galleries
 
-    def get_reddit_gallery_map(self):
+    @staticmethod
+    def _gallery_fields(light=False):
+        if light:
+            return "id title urls scenes { id urls files { id } }"
+        return (
+            "id title urls photographer tags { id name } "
+            "scenes { id title urls files { id } tags { id } } performers { id }"
+        )
+
+    def get_reddit_gallery_map(self, light=False):
         data = self.query(
-            """
-            query {
+            f"""
+            query {{
               findGalleries(
-                gallery_filter: { url: { value: "reddit.com", modifier: INCLUDES } }
-                filter: { per_page: -1 }
-              ) {
-                galleries { id title urls photographer tags { id name } scenes { id title urls files { id } tags { id } } performers { id } }
-              }
-            }
+                gallery_filter: {{ url: {{ value: "reddit.com", modifier: INCLUDES }} }}
+                filter: {{ per_page: -1 }}
+              ) {{
+                galleries {{ {self._gallery_fields(light)} }}
+              }}
+            }}
             """
         )
         result = {}
@@ -208,17 +422,17 @@ class StashClient:
                 result.setdefault(url, gallery)
         return result
 
-    def find_gallery_by_url(self, url):
+    def find_gallery_by_url(self, url, light=False):
         data = self.query(
-            """
-            query($url: String!) {
+            f"""
+            query($url: String!) {{
               findGalleries(
-                gallery_filter: { url: { value: $url, modifier: INCLUDES } }
-                filter: { per_page: -1 }
-              ) {
-                galleries { id title urls photographer tags { id name } scenes { id title urls files { id } tags { id } } performers { id } }
-              }
-            }
+                gallery_filter: {{ url: {{ value: $url, modifier: INCLUDES }} }}
+                filter: {{ per_page: -1 }}
+              ) {{
+                galleries {{ {self._gallery_fields(light)} }}
+              }}
+            }}
             """,
             {"url": url},
         )

@@ -1,0 +1,21 @@
+.scene-player-embedded-container {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  height: 100%;
+  max-height: calc(100vh - 4rem);
+  padding-bottom: 0.25rem;
+}
+@media (min-width: 1200px) {
+  .scene-player-embedded-container {
+    height: 100vh;
+  }
+}
+
+.scene-player-embedded {
+  border: 0;
+  width: 100%;
+  height: 56.25vw;
+}
+
+/*# sourceMappingURL=embeddedScenePlayer.css.map */

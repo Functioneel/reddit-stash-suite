@@ -1,5 +1,7 @@
 """Link and unlink Stash performers on downloaded Reddit scenes, images and galleries."""
 
+from sqlalchemy.orm import joinedload
+
 from app.database.database import SessionLocal
 from app.database.models import DownloadedFile, RedditSource
 from app.reddit.parser import parse_reddit_urls
@@ -38,7 +40,7 @@ def _post_matches(post, names):
 
 
 def _downloaded_files(db, names=None):
-    files = db.query(DownloadedFile).all()
+    files = db.query(DownloadedFile).options(joinedload(DownloadedFile.post)).all()
     if names is not None:
         files = [file for file in files if _post_matches(file.post, names)]
     return files

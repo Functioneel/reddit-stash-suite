@@ -12,7 +12,8 @@
   // The in-app nav opens the page on a root URL with a query flag, so refreshing the browser
   // (F5) is served by Stash instead of returning 404 for a plugin-only route.
   const HOME_URL = "/?reddit-agent=1";
-  const POLL_MS = 5000;
+  const ACTIVE_POLL_MS = 3000;
+  const IDLE_POLL_MS = 15000;
 
   const React = PluginApi.React;
   const h = React.createElement;
@@ -256,6 +257,13 @@
     const [postUrl, setPostUrl] = React.useState("");
     const [postBusy, setPostBusy] = React.useState(false);
     const [downloadJob, setDownloadJob] = React.useState(null);
+    const downloadJobRef = React.useRef(null);
+    React.useEffect(
+      function () {
+        downloadJobRef.current = downloadJob;
+      },
+      [downloadJob]
+    );
     const [downloadError, setDownloadError] = React.useState(null);
     const [showJobLog, setShowJobLog] = React.useState(false);
     const [recentDownloads, setRecentDownloads] = React.useState([]);
@@ -300,20 +308,45 @@
 
     const refresh = React.useCallback(
       async function () {
+        let current = null;
         try {
-          const current = await call("status");
-          setStatus(current);
+          let downloads = null;
           try {
-            const downloads = await call("download_status");
-            setRecentDownloads((downloads && downloads.downloads) || []);
-          } catch (downloadsErr) {
-            // Keep the old list; the status call above already proved the agent is reachable.
+            const dashboard = await call("dashboard");
+            if (dashboard && dashboard.status) {
+              current = dashboard.status;
+              downloads = dashboard.downloads || { downloads: [] };
+            }
+          } catch (dashboardErr) {
+            // Older agent without /api/dashboard: fall back to separate calls.
           }
+          if (!current) {
+            current = await call("status");
+            try {
+              downloads = await call("download_status");
+            } catch (downloadsErr) {
+              // Keep the old list; the status call above already proved the agent is reachable.
+            }
+          }
+          setStatus(current);
+          if (downloads) setRecentDownloads((downloads && downloads.downloads) || []);
           setError(null);
+          const last = current && current.last_download;
+          if (last && last.id && !downloadJobRef.current) {
+            call("download_status", { id: last.id })
+              .then(function (job) {
+                if (job && !downloadJobRef.current) {
+                  downloadJobRef.current = job;
+                  setDownloadJob(job);
+                }
+              })
+              .catch(function () {});
+          }
         } catch (err) {
           setStatus(null);
           setError(errorMessage(err));
         }
+        return current;
       },
       [call]
     );
@@ -704,12 +737,31 @@
 
     React.useEffect(
       function () {
-        refresh();
+        let cancelled = false;
+        let timer = null;
+        async function tick() {
+          if (cancelled) return;
+          let current = null;
+          if (!document.hidden) current = await refresh();
+          if (cancelled) return;
+          const active = !!(current && current.running);
+          const delay = document.hidden ? IDLE_POLL_MS : active ? ACTIVE_POLL_MS : IDLE_POLL_MS;
+          timer = setTimeout(tick, delay);
+        }
+        function onVisibility() {
+          if (!document.hidden) {
+            if (timer) clearTimeout(timer);
+            tick();
+          }
+        }
         refreshSources();
         refreshRuntimeSettings();
-        const timer = setInterval(refresh, POLL_MS);
+        tick();
+        document.addEventListener("visibilitychange", onVisibility);
         return function () {
-          clearInterval(timer);
+          cancelled = true;
+          if (timer) clearTimeout(timer);
+          document.removeEventListener("visibilitychange", onVisibility);
         };
       },
       [refresh, refreshSources, refreshRuntimeSettings]
@@ -722,39 +774,13 @@
       function () {
         if (!activeJobId) return undefined;
         const timer = setInterval(function () {
-          refreshJob(activeJobId);
+          if (!document.hidden) refreshJob(activeJobId);
         }, 2000);
         return function () {
           clearInterval(timer);
         };
       },
       [activeJobId, refreshJob]
-    );
-
-    // Show the last post download (with its log and result links) when the page opens.
-    React.useEffect(
-      function () {
-        let cancelled = false;
-        (async function () {
-          try {
-            const current = await call("status");
-            const last = current && current.last_download;
-            if (!last || !last.id) return;
-            const job = await call("download_status", { id: last.id });
-            if (!cancelled) {
-              setDownloadJob(function (previous) {
-                return previous || job;
-              });
-            }
-          } catch (err) {
-            // Status refresh reports connection problems.
-          }
-        })();
-        return function () {
-          cancelled = true;
-        };
-      },
-      [call]
     );
 
     const online = status !== null;

@@ -64,7 +64,8 @@ def test_cookie_files(tmp_path):
     target = tmp_path / "data" / "c.txt"
 
     assert gallery_dl_cookie_file(str(source), str(target)) == str(target)
-    assert (target.stat().st_mode & 0o777) == 0o600
+    if os.name != "nt":
+        assert (target.stat().st_mode & 0o777) == 0o600
     assert load_cookie_header(str(source)) == "reddit_session=abc"
     assert load_cookie_header(str(target)) == "reddit_session=abc"
     assert gallery_dl_cookie_file(str(target), "unused") == str(target)
@@ -108,7 +109,8 @@ def test_parse_cookie_export_json_and_netscape(tmp_path):
 
     target = tmp_path / "config" / "reddit-cookies.json"
     save_cookies(cookies, str(target))
-    assert (target.stat().st_mode & 0o777) == 0o600
+    if os.name != "nt":
+        assert (target.stat().st_mode & 0o777) == 0o600
     assert login_cookie_status(str(target), now=now)["days_left"] == 1
 
     expires = now + 10

@@ -32,8 +32,9 @@ database:
 agent:
   # Token for the HTTP API; the Stash plugin sends it. Or AGENT_TOKEN in .env.
   token: ""
-  # How many downloads run at once (single-post jobs and bulk sync downloads).
-  download_workers: 3
+  # How many downloads run at once (single-post jobs and bulk sync downloads). Clamped to 1-8.
+  # Can also be set with DOWNLOAD_WORKERS in .env.
+  download_workers: 6
 
 retention:
   # Keep the newest N downloaded Reddit posts. Older posts are deleted from Stash and disk,

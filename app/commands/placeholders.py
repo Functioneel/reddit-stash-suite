@@ -85,7 +85,7 @@ def ensure_companion_scenes(stash, gallery, post_title, post_url, image_ids):
 
 
 def update_gallery_scenes_after_download(stash, gallery, gallery_id, real_scene_ids, extra_scene_ids=None):
-    """Link real scenes (and image companions) and remove external placeholder fileless scenes."""
+    """Link real scenes (and existing companions) and remove external placeholder fileless scenes."""
     existing = (gallery or {}).get("scenes") or []
     placeholders = placeholder_scene_ids(gallery)
     real_existing = {str(scene["id"]) for scene in existing if str(scene["id"]) not in placeholders}
@@ -96,11 +96,27 @@ def update_gallery_scenes_after_download(stash, gallery, gallery_id, real_scene_
             stash.set_gallery_scene_ids(gallery_id, wanted)
         except StashError as exc:
             print(f"Could not update scenes of gallery {gallery_id}: {exc}")
-    for scene_id in placeholders:
+    if placeholders:
         try:
-            stash.destroy_scene(scene_id, delete_file=False)
-        except StashError as exc:
-            print(f"Could not remove placeholder scene {scene_id}: {exc}")
+            operations = [
+                {
+                    "field": "sceneDestroy",
+                    "input_type": "SceneDestroyInput",
+                    "input": {"id": str(scene_id), "delete_file": False, "delete_generated": True},
+                    "select": None,
+                }
+                for scene_id in sorted(placeholders)
+            ]
+            results = stash.mutate_batch(operations)
+            for scene_id, result in zip(sorted(placeholders), results, strict=False):
+                if not result.get("ok"):
+                    print(f"Could not remove placeholder scene {scene_id}: {result.get('error')}")
+        except (AttributeError, StashError):
+            for scene_id in placeholders:
+                try:
+                    stash.destroy_scene(scene_id, delete_file=False)
+                except StashError as inner:
+                    print(f"Could not remove placeholder scene {scene_id}: {inner}")
 
 
 def _media_urls(row):
@@ -115,11 +131,7 @@ def pending_posts():
     """All Reddit posts that are queued for download but not downloaded yet."""
     db = SessionLocal()
     try:
-        rows = (
-            db.query(RedditPost)
-            .filter(RedditPost.downloaded.is_(False), RedditPost.deleted.isnot(True))
-            .all()
-        )
+        rows = db.query(RedditPost).filter(RedditPost.downloaded.is_(False), RedditPost.deleted.isnot(True)).all()
         return [
             {
                 "reddit_id": row.reddit_id,
@@ -161,6 +173,33 @@ def _ensure_placeholder_scenes(stash, gallery_id, title, post_url, media_urls, e
     return set(existing_scene_ids) | set(added)
 
 
+def _scene_create_operation(gallery_id, title, post_url, media_url):
+    return {
+        "field": "sceneCreate",
+        "input_type": "SceneCreateInput",
+        "input": {
+            "title": (title or "Reddit video") + " (external placeholder)",
+            "urls": [media_url, post_url],
+            "gallery_ids": [str(gallery_id)],
+        },
+    }
+
+
+def _gallery_create_operation(post, url, media_urls):
+    payload = {
+        "title": post.get("title") or post.get("reddit_id") or url,
+        "urls": [url] + media_urls,
+    }
+    photographer = _author(post.get("author"))
+    if photographer:
+        payload["photographer"] = photographer
+    return {
+        "field": "galleryCreate",
+        "input_type": "GalleryCreateInput",
+        "input": payload,
+    }
+
+
 def _scene_urls(scenes):
     urls = set()
     for scene in scenes or []:
@@ -171,19 +210,26 @@ def _scene_urls(scenes):
 
 
 def create_placeholder_galleries(config, posts):
-    """Create a Stash gallery for each post URL that does not have one yet."""
+    """Create/update Stash galleries for the given new or changed posts.
+
+    Mutations are batched with GraphQL aliases and only the minimal gallery fields are loaded.
+    """
     if not posts:
         return {"placeholder_galleries_created": 0}
 
     stash = StashClient.from_config(config)
     try:
-        existing = stash.get_reddit_gallery_map()
+        existing = stash.get_reddit_gallery_map(light=True)
     except StashError as exc:
         print(f"Placeholder galleries skipped (Stash unavailable): {exc}")
         return {"placeholder_galleries_created": 0}
 
     created = 0
     updated = 0
+    update_ops = []
+    update_targets = []
+    new_posts = []
+
     for post in posts:
         url = (post.get("url") or "").strip()
         if not url:
@@ -191,52 +237,83 @@ def create_placeholder_galleries(config, posts):
         media_urls = [value for value in post.get("media_urls") or [] if value and value != url]
         gallery = existing.get(url)
         if gallery:
-            # Existing placeholder: refresh its external media URLs (e.g. replace an old embed with a direct video)
-            # and make sure video placeholders have a fileless scene for Climax/player tracking.
             if media_urls:
                 desired_urls = [url] + media_urls
                 if list(gallery.get("urls") or []) != desired_urls:
-                    try:
-                        stash.update_gallery_urls(gallery["id"], desired_urls)
-                        gallery["urls"] = desired_urls
-                        updated += 1
-                    except StashError as exc:
-                        print(f"Could not update placeholder media URLs for gallery {gallery['id']}: {exc}")
-            scenes = gallery.get("scenes") or []
-            existing_scene_ids = {str(scene["id"]) for scene in scenes}
+                    update_ops.append(
+                        {
+                            "field": "galleryUpdate",
+                            "input_type": "GalleryUpdateInput",
+                            "input": {"id": str(gallery["id"]), "urls": desired_urls},
+                        }
+                    )
+                    update_targets.append(("urls", gallery, url, desired_urls))
+            scenes = gallery.get("scenes")
+            if not isinstance(scenes, list):
+                scenes = []
+                gallery["scenes"] = scenes
             existing_scene_urls = _scene_urls(scenes)
-            before = set(existing_scene_ids)
-            after = _ensure_placeholder_scenes(
-                stash, gallery["id"], gallery.get("title"), url, media_urls, existing_scene_ids, existing_scene_urls
-            )
-            if after != before:
-                # Reload scenes details for subsequent passes in this run.
-                try:
-                    fresh = stash.find_gallery_by_url(url)
-                    gallery["scenes"] = (fresh or {}).get("scenes") or []
-                except StashError:
-                    pass
-                updated += 1
+            missing_video_urls = [
+                media_url
+                for media_url in media_urls
+                if is_video_media_url(media_url) and media_url not in existing_scene_urls
+            ]
+            for media_url in missing_video_urls:
+                update_ops.append(_scene_create_operation(gallery["id"], gallery.get("title"), url, media_url))
+                update_targets.append(("scene", gallery, url, media_url))
             continue
 
-        title = post.get("title") or post.get("reddit_id") or url
-        try:
+        new_posts.append((post, url, media_urls))
+
+    # Existing galleries: batch URL refreshes and missing placeholder scene creations.
+    if update_ops:
+        results = stash.mutate_batch(update_ops)
+        for (kind, gallery, url, payload), result in zip(update_targets, results, strict=False):
+            if not result.get("ok"):
+                print(f"Could not update placeholder gallery {gallery.get('id')} ({url}): {result.get('error')}")
+                continue
+            if kind == "urls":
+                gallery["urls"] = payload
+            else:
+                scene_id = str((result.get("data") or {}).get("id"))
+                gallery.setdefault("scenes", []).append({"id": scene_id, "urls": [payload, url]})
+            updated += 1
+
+    # New galleries: batch galleryCreate, then one batch for their placeholder scenes.
+    if new_posts:
+        create_ops = [_gallery_create_operation(post, url, media_urls) for post, url, media_urls in new_posts]
+        create_results = stash.mutate_batch(create_ops)
+        scene_ops = []
+        scene_targets = []
+        for (post, url, media_urls), result in zip(new_posts, create_results, strict=False):
+            if not result.get("ok"):
+                print(f"Could not create placeholder gallery for {url}: {result.get('error')}")
+                continue
+            gallery_id = str((result.get("data") or {}).get("id"))
+            title = post.get("title") or post.get("reddit_id") or url
             photographer = _author(post.get("author"))
-            gallery_id = str(stash.create_gallery(title, url, media_urls, photographer=photographer))
-            scene_ids = _ensure_placeholder_scenes(
-                stash, gallery_id, title, url, media_urls, set(), set()
-            )
-            existing[url] = {
+            gallery = {
                 "id": gallery_id,
                 "title": title,
                 "urls": [url] + media_urls,
                 "photographer": photographer,
                 "performers": [],
-                "scenes": [{"id": scene_id, "urls": []} for scene_id in scene_ids],
+                "scenes": [],
             }
+            existing[url] = gallery
             created += 1
-        except StashError as exc:
-            print(f"Could not create placeholder gallery for {url}: {exc}")
+            for media_url in media_urls:
+                if is_video_media_url(media_url):
+                    scene_ops.append(_scene_create_operation(gallery_id, title, url, media_url))
+                    scene_targets.append((gallery, url, media_url))
+        if scene_ops:
+            scene_results = stash.mutate_batch(scene_ops)
+            for (gallery, url, media_url), result in zip(scene_targets, scene_results, strict=False):
+                if not result.get("ok"):
+                    print(f"Could not create placeholder scene for {media_url}: {result.get('error')}")
+                    continue
+                scene_id = str((result.get("data") or {}).get("id"))
+                gallery["scenes"].append({"id": scene_id, "urls": [media_url, url]})
 
     if created or updated:
         print(f"Placeholder galleries created: {created}, updated: {updated}")

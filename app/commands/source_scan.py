@@ -59,7 +59,11 @@ def _media_key(data):
 
     if url:
         clean = html.unescape(url).split("?", 1)[0].split("#", 1)[0].rstrip("/")
-        if domain in ("i.redd.it", "i.imgur.com", "imgur.com", "v.redd.it", "v.reddit.com") or IMAGE_EXT_PATTERN.search(clean) or VIDEO_EXT_PATTERN.search(clean):
+        if (
+            domain in ("i.redd.it", "i.imgur.com", "imgur.com", "v.redd.it", "v.reddit.com")
+            or IMAGE_EXT_PATTERN.search(clean)
+            or VIDEO_EXT_PATTERN.search(clean)
+        ):
             return "url:" + clean.lower()
         match = re.search(r"redd\.it/([A-Za-z0-9]+)", clean, re.IGNORECASE)
         if match:
@@ -93,7 +97,7 @@ def _media_urls(data):
                 add(html.unescape(media_url).partition("?")[0].replace("/preview.", "/i.", 1))
         if not urls:
             for media in metadata.values():
-                if (media.get("status") in (None, "valid")):
+                if media.get("status") in (None, "valid"):
                     source = media.get("s") or {}
                     media_url = source.get("u") or source.get("gif") or source.get("mp4")
                     if media_url:
@@ -102,9 +106,11 @@ def _media_urls(data):
     if domain == "redgifs.com" or "redgifs.com/watch/" in url or "redgifs.com/ifr/" in url:
         # Prefer redgifs' direct MP4 (has audio) derived from the oEmbed poster URL. Reddit's own
         # preview MP4 (v.redd.it) is silent, so use it only as a fallback.
-        oembed = ((data.get("media") or {}).get("oembed") or (data.get("secure_media") or {}).get("oembed") or {})
+        oembed = (data.get("media") or {}).get("oembed") or (data.get("secure_media") or {}).get("oembed") or {}
         thumb_url = str(oembed.get("thumbnail_url") or "")
-        direct = re.match(r"https?://media\.redgifs\.com/(.+?)-(?:poster|mobile|silent)\.jpe?g", thumb_url, re.IGNORECASE)
+        direct = re.match(
+            r"https?://media\.redgifs\.com/(.+?)-(?:poster|mobile|silent)\.jpe?g", thumb_url, re.IGNORECASE
+        )
         if direct:
             add(f"https://media.redgifs.com/{direct.group(1)}-mobile.mp4")
         else:
@@ -120,7 +126,8 @@ def _media_urls(data):
                     embed = re.search(r'src="([^"]+)"', embed_html)
                     if embed:
                         add(embed.group(1))
-                    for frame in re.findall(r'src="([^"]+)"', str((data.get("secure_media_embed") or {}).get("content") or "")):
+                    embed_content = str((data.get("secure_media_embed") or {}).get("content") or "")
+                    for frame in re.findall(r'src="([^"]+)"', embed_content):
                         add(frame)
 
     if data.get("is_video") or domain in ("v.redd.it", "v.reddit.com"):
@@ -169,8 +176,21 @@ def source_url(source_type, source_name):
     return None
 
 
-def fetch_source_posts(config, source_type, source_name, limit=None):
-    """Recent posts of a subreddit/user/multireddit via Reddit's JSON listing with pagination."""
+def fetch_source_posts(
+    config,
+    source_type,
+    source_name,
+    limit=None,
+    session=None,
+    is_known=None,
+    incremental=True,
+):
+    """Recent posts of a subreddit/user/multireddit via Reddit's JSON listing with pagination.
+
+    With incremental=True and is_known, stop paging as soon as a known (already stored) post is
+    reached; sorted-new listings only get older after that. Weighted multireddit pools still need
+    the full candidate window.
+    """
     endpoint = _listing_endpoint(source_type, source_name)
     if not endpoint:
         return []
@@ -198,30 +218,50 @@ def fetch_source_posts(config, source_type, source_name, limit=None):
     posts = []
     seen = set()
     after = None
+    http = session or requests
+    stop_on_known = bool(incremental and is_known and not weights)
 
     while len(posts) < fetch_limit:
         params = {"limit": min(100, max(fetch_limit - len(posts), 1)), "sort": "new", "raw_json": "1"}
         if after:
             params["after"] = after
         try:
-            response = requests.get(endpoint, params=params, headers=headers, timeout=LISTING_TIMEOUT)
+            response = http.get(endpoint, params=params, headers=headers, timeout=LISTING_TIMEOUT)
         except requests.RequestException as exc:
             raise SourceScanError(f"could not reach Reddit for {source_type}:{source_name}: {exc}") from None
-
-        if response.status_code == 404:
-            raise SourceScanError(f"Not found or private: {source_type}:{source_name}")
-        if response.status_code == 403:
-            raise SourceScanError(
-                f"Reddit refused {source_type}:{source_name} (HTTP 403; cookies may be expired or it is private)"
-            )
-        if response.status_code >= 400:
-            raise SourceScanError(f"Reddit returned HTTP {response.status_code} for {source_type}:{source_name}")
         try:
-            listing = response.json().get("data") or {}
-        except ValueError:
-            raise SourceScanError(f"Reddit returned no JSON for {source_type}:{source_name}") from None
+            status_code = response.status_code
+            if status_code == 404:
+                raise SourceScanError(f"Not found or private: {source_type}:{source_name}")
+            if status_code == 403:
+                raise SourceScanError(
+                    f"Reddit refused {source_type}:{source_name} (HTTP 403; cookies may be expired or it is private)"
+                )
+            if status_code >= 400:
+                raise SourceScanError(f"Reddit returned HTTP {status_code} for {source_type}:{source_name}")
+            try:
+                listing = response.json().get("data") or {}
+            except ValueError:
+                raise SourceScanError(f"Reddit returned no JSON for {source_type}:{source_name}") from None
+        finally:
+            close = getattr(response, "close", None)
+            if close:
+                close()
 
         children = listing.get("children") or []
+        page_ids = []
+        if stop_on_known:
+            for child in children:
+                if child.get("kind") != "t3":
+                    continue
+                data = child.get("data") or {}
+                if data.get("stickied") or data.get("pinned"):
+                    continue
+                post_id = str(data.get("id") or "").lower()
+                if post_id:
+                    page_ids.append(f"t3_{post_id}")
+        known_on_page = set(is_known(page_ids)) if stop_on_known and page_ids else set()
+        reached_known = False
         for child in children:
             if len(posts) >= fetch_limit:
                 break
@@ -233,12 +273,16 @@ def fetch_source_posts(config, source_type, source_name, limit=None):
             post_id = str(data.get("id") or "").lower()
             if not post_id or post_id in seen:
                 continue
+            reddit_id = f"t3_{post_id}"
+            if stop_on_known and reddit_id in known_on_page:
+                reached_known = True
+                break
             seen.add(post_id)
             permalink = data.get("permalink") or f"/comments/{post_id}/"
             post_url = "https://www.reddit.com" + permalink if str(permalink).startswith("/") else str(permalink)
             posts.append(
                 {
-                    "reddit_id": f"t3_{post_id}",
+                    "reddit_id": reddit_id,
                     "title": data.get("title"),
                     "url": post_url,
                     "author": data.get("author"),
@@ -249,6 +293,8 @@ def fetch_source_posts(config, source_type, source_name, limit=None):
                 }
             )
 
+        if reached_known:
+            break
         after = listing.get("after")
         if not after or not children:
             break
@@ -267,9 +313,11 @@ def scan_sources(config, manual_only=False, limit=None, source_ids=None):
     scanned = failed = added = skipped = duplicates = 0
     new_urls = []
     new_posts = []
+    updated_posts = []
     batch_media = {}
     existing_cache = {}
     delay = float(config.get("reddit", {}).get("request_delay_seconds") or 0)
+    session = requests.Session()
 
     try:
         query = db.query(RedditSource).filter(RedditSource.paused.isnot(True))
@@ -280,12 +328,28 @@ def scan_sources(config, manual_only=False, limit=None, source_ids=None):
         sources = query.all()
         print(f"Scanning Reddit sources: {len(sources)}")
 
+        def lookup_known(reddit_ids):
+            missing = [rid for rid in reddit_ids if rid and rid not in existing_cache]
+            if missing:
+                for start in range(0, len(missing), 500):
+                    chunk = missing[start : start + 500]
+                    for row in db.query(RedditPost).filter(RedditPost.reddit_id.in_(chunk)).all():
+                        existing_cache[row.reddit_id] = row
+            return {rid for rid in reddit_ids if rid in existing_cache}
+
         for index, source in enumerate(sources):
             if index and delay:
                 time.sleep(delay)
 
             try:
-                posts = fetch_source_posts(config, source.source_type, source.source_name, limit)
+                posts = fetch_source_posts(
+                    config,
+                    source.source_type,
+                    source.source_name,
+                    limit,
+                    session=session,
+                    is_known=lookup_known,
+                )
             except SourceScanError as exc:
                 failed += 1
                 print(f"SOURCE FAILED {source.source_type}:{source.source_name}: {exc}")
@@ -293,9 +357,7 @@ def scan_sources(config, manual_only=False, limit=None, source_ids=None):
 
             # One bulk lookup per source instead of one query per post.
             missing_ids = {
-                post["reddit_id"]
-                for post in posts
-                if post.get("reddit_id") and post["reddit_id"] not in existing_cache
+                post["reddit_id"] for post in posts if post.get("reddit_id") and post["reddit_id"] not in existing_cache
             }
             if missing_ids:
                 missing_ids = list(missing_ids)
@@ -309,24 +371,35 @@ def scan_sources(config, manual_only=False, limit=None, source_ids=None):
             for post in posts:
                 existing = existing_cache.get(post["reddit_id"])
                 if existing:
+                    changed = False
                     if existing.posted_at is None and post.get("posted_at"):
                         existing.posted_at = post["posted_at"]
+                        changed = True
                     if not existing.author and post.get("author"):
                         existing.author = post["author"]
+                        changed = True
                     if post.get("media_urls"):
                         media_urls_json = json.dumps(post["media_urls"])
                         if existing.media_urls != media_urls_json:
                             existing.media_urls = media_urls_json
+                            changed = True
+                    if changed and existing.url:
+                        updated_posts.append(
+                            {
+                                "reddit_id": existing.reddit_id,
+                                "url": existing.url,
+                                "title": existing.title,
+                                "author": existing.author,
+                                "media_urls": post.get("media_urls") or [],
+                            }
+                        )
                     skipped += 1
                     continue
 
                 media_key = post.get("media_key")
                 if media_key and media_key in batch_media:
                     duplicates += 1
-                    print(
-                        f"SKIPPED duplicate media in batch: {post['reddit_id']} "
-                        f"(same as {batch_media[media_key]})"
-                    )
+                    print(f"SKIPPED duplicate media in batch: {post['reddit_id']} (same as {batch_media[media_key]})")
                     continue
 
                 post_source = source.source_name
@@ -364,7 +437,14 @@ def scan_sources(config, manual_only=False, limit=None, source_ids=None):
             print(f"{source.source_type}:{source.source_name}: {len(posts)} posts, {new_here} new")
 
     finally:
+        session.close()
         db.close()
+
+    # Avoid duplicate placeholder refreshes when the same existing post changed multiple times.
+    deduped_updated = {}
+    for post in updated_posts:
+        deduped_updated[post["reddit_id"]] = post
+    updated_posts = list(deduped_updated.values())
 
     print(
         f"Sources scanned: {scanned}, failed: {failed}, new posts: {added}, "
@@ -378,6 +458,7 @@ def scan_sources(config, manual_only=False, limit=None, source_ids=None):
         "posts_duplicates": duplicates,
         "new_urls": new_urls,
         "new_posts": new_posts,
+        "updated_posts": updated_posts,
     }
 
 
@@ -385,11 +466,13 @@ def run(config):
     result = scan_sources(config)
     result.pop("new_urls", None)
     new_posts = result.pop("new_posts", [])
+    updated_posts = result.pop("updated_posts", [])
+    posts_to_update = new_posts + updated_posts
     try:
         from app.commands import placeholders
 
-        pending = placeholders.pending_posts()
-        result.update(placeholders.create_placeholder_galleries(config, pending or new_posts))
+        if posts_to_update:
+            result.update(placeholders.create_placeholder_galleries(config, posts_to_update))
     except Exception as exc:
         print(f"Placeholder galleries failed: {type(exc).__name__}: {exc}")
     return result

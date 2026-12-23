@@ -29,7 +29,10 @@ def init_db(path):
         cursor = dbapi_connection.cursor()
         try:
             cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
             cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.execute("PRAGMA temp_store=MEMORY")
+            cursor.execute("PRAGMA cache_size=-16000")
         finally:
             cursor.close()
 
@@ -38,7 +41,22 @@ def init_db(path):
     from app.database import models  # noqa: F401 - registers the tables
 
     Base.metadata.create_all(bind=engine)
-    return add_missing_columns()
+    added = add_missing_columns()
+    ensure_indexes()
+    return added
+
+
+def ensure_indexes():
+    statements = [
+        "CREATE INDEX IF NOT EXISTS ix_downloaded_files_reddit_post_id ON downloaded_files (reddit_post_id)",
+        "CREATE INDEX IF NOT EXISTS ix_downloaded_files_imported "
+        "ON downloaded_files (stash_imported, performer_linked)",
+        "CREATE INDEX IF NOT EXISTS ix_reddit_posts_downloaded_deleted ON reddit_posts (downloaded, deleted)",
+        "CREATE INDEX IF NOT EXISTS ix_reddit_sources_performer_paused ON reddit_sources (performer_id, paused)",
+    ]
+    with engine.begin() as conn:
+        for statement in statements:
+            conn.execute(text(statement))
 
 
 def add_missing_columns():

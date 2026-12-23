@@ -7,6 +7,7 @@ as {"output": ...} or {"error": ...}.
 """
 
 import base64
+import http.client
 import json
 import os
 import socket
@@ -19,7 +20,7 @@ import urllib.parse
 import urllib.request
 
 PLUGIN_ID = "reddit-stash-agent"
-POLL_SECONDS = 3
+POLL_SECONDS = 1
 
 
 # Stash plugin log protocol: SOH + level + STX + message on stderr.
@@ -209,7 +210,7 @@ def climax_ws_o_event(base, token, scene_id, occurred_at):
         sock.sendall(handshake.encode("ascii"))
         head = b""
         while not head.endswith(b"\r\n\r\n"):
-            chunk = sock.recv(1)
+            chunk = sock.recv(4096)
             if not chunk:
                 raise RuntimeError("Climax WebSocket handshake failed: connection closed")
             head += chunk
@@ -257,6 +258,39 @@ class Agent:
             raise RuntimeError("Agent URL is not configured (Settings > Plugins > Reddit Stash Agent)")
         self.url = url
         self.token = str(settings.get("agent_token") or "").strip()
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise RuntimeError(f"Invalid Agent URL: {url}")
+        self._scheme = parsed.scheme
+        self._host = parsed.hostname
+        self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self._base_path = parsed.path.rstrip("/")
+        self._conn = None
+
+    def _connection(self, timeout):
+        if self._conn is None:
+            if self._scheme == "https":
+                self._conn = http.client.HTTPSConnection(
+                    self._host, self._port, timeout=timeout, context=ssl._create_unverified_context()
+                )
+            else:
+                self._conn = http.client.HTTPConnection(self._host, self._port, timeout=timeout)
+        else:
+            self._conn.timeout = timeout
+            if self._conn.sock is not None:
+                try:
+                    self._conn.sock.settimeout(timeout)
+                except OSError:
+                    pass
+        return self._conn
+
+    def close(self):
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
 
     def request(self, path, method="GET", body=None, timeout=20):
         headers = {"Accept": "application/json"}
@@ -266,22 +300,35 @@ class Agent:
             headers["Content-Type"] = "application/json"
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
+        target = self._base_path + path
 
-        request = urllib.request.Request(self.url + path, data=data, method=method, headers=headers)
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                payload = response.read()
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
+        last_error = None
+        for attempt in range(2):
             try:
-                detail = json.loads(detail).get("detail", detail)
-            except ValueError:
-                pass
-            raise AgentError(f"Agent returned HTTP {exc.code}: {detail}", exc.code) from None
-        except urllib.error.URLError as exc:
-            raise AgentError(f"Could not reach agent at {self.url}: {exc.reason}") from None
-
-        return json.loads(payload) if payload else {}
+                connection = self._connection(timeout)
+                connection.request(method, target, body=data, headers=headers)
+                response = connection.getresponse()
+                payload = response.read()
+                status = response.status
+                if response.getheader("Connection", "").lower() == "close":
+                    self.close()
+                if status >= 400:
+                    detail = payload.decode("utf-8", errors="replace")
+                    try:
+                        detail = json.loads(detail).get("detail", detail)
+                    except ValueError:
+                        pass
+                    raise AgentError(f"Agent returned HTTP {status}: {detail}", status)
+                return json.loads(payload) if payload else {}
+            except AgentError:
+                raise
+            except (http.client.HTTPException, OSError) as exc:
+                last_error = exc
+                self.close()
+                if attempt == 0:
+                    continue
+                break
+        raise AgentError(f"Could not reach agent at {self.url}: {last_error}") from None
 
 
 def push_scheduler_settings(agent, settings):
@@ -394,6 +441,9 @@ def run_mode(mode, agent, settings, as_task=False, args=None, plugin_input=None)
             )
         return result
 
+    if mode == "dashboard":
+        return agent.request("/api/dashboard")
+
     if mode == "config":
         result = push_scheduler_settings(agent, settings)
         log_info(
@@ -478,9 +528,7 @@ def run_mode(mode, agent, settings, as_task=False, args=None, plugin_input=None)
         performer_id = str((args or {}).get("performer_id") or "").strip()
         if not performer_id:
             raise RuntimeError("link_performer needs the argument performer_id")
-        result = agent.request(
-            "/api/performers/link", method="POST", body={"performer_id": performer_id}, timeout=300
-        )
+        result = agent.request("/api/performers/link", method="POST", body={"performer_id": performer_id}, timeout=300)
         log_info(
             f"Performer {performer_id} linked: scenes={result.get('scenes_linked', 0)}, "
             f"images={result.get('images_linked', 0)}, galleries={result.get('galleries_linked', 0)}"
@@ -640,8 +688,16 @@ def main():
     as_task = len(sys.argv) > 1
     mode = sys.argv[1] if as_task else args.get("mode") or "health"
 
-    settings = get_settings(plugin_input)
-    result = run_mode(mode, Agent(settings), settings, as_task, args, plugin_input)
+    if mode == "climax_session":
+        # Climax transport does not need the agent settings unless args omit climax_url/token.
+        result = run_mode(mode, None, {}, as_task, args, plugin_input)
+    else:
+        settings = get_settings(plugin_input)
+        agent = Agent(settings)
+        try:
+            result = run_mode(mode, agent, settings, as_task, args, plugin_input)
+        finally:
+            agent.close()
     print(json.dumps({"output": result}))
 
 

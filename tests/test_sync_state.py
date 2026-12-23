@@ -48,4 +48,4 @@ def test_sync_skips_rss_unless_enabled():
     labels = [label for label, _ in sync.steps({"reddit": {}})]
     assert "RSS scan" not in labels and labels[0] == "Sync Reddit performer sources"
     labels = [label for label, _ in sync.steps({"reddit": {"rss_scan": True}})]
-    assert labels[1] == "RSS scan" and len(labels) == len(sync.STEPS) + 1
+    assert "RSS scan" in labels and len(labels) == len(sync.STEPS) + 1

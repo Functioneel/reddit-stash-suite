@@ -253,6 +253,12 @@ def get_status():
     return result
 
 
+@app.get("/api/dashboard", dependencies=api)
+def get_dashboard(downloads: int = Query(default=20, ge=1, le=post_downloads.KEEP_JOBS)):
+    """Status and recent download jobs in one request for the Stash plugin page."""
+    return {"status": get_status(), "downloads": post_downloads.list_jobs(downloads)}
+
+
 @app.get("/api/config", dependencies=api)
 def get_config():
     return get_scheduler_status()
@@ -449,17 +455,21 @@ def check_sources(request: SourceCheckRequest):
     """Scan sources for recent posts and queue the new ones for download."""
     post_downloads.ensure_db(config)
     result = source_scan.scan_sources(config, manual_only=not request.all)
+    new_posts = result.get("new_posts") or []
+    updated_posts = result.get("updated_posts") or []
     result.pop("new_urls", None)
     result.pop("new_posts", None)
+    result.pop("updated_posts", None)
     try:
         result.update(retention.run(config, dry_run=False))
     except Exception as exc:
         print(f"Retention failed: {type(exc).__name__}: {exc}", flush=True)
-    pending_posts = placeholders.pending_posts()
     try:
-        result.update(placeholders.create_placeholder_galleries(config, pending_posts))
+        if new_posts or updated_posts:
+            result.update(placeholders.create_placeholder_galleries(config, new_posts + updated_posts))
     except Exception as exc:
         print(f"Placeholder galleries failed: {type(exc).__name__}: {exc}", flush=True)
+    pending_posts = placeholders.pending_posts()
     sync_started = False
     posts = []
     queued = 0
@@ -566,11 +576,7 @@ def media_proxy_allowed(url):
     if parsed.port not in (None, 80, 443):
         return False
     host = parsed.hostname.lower().rstrip(".")
-    return (
-        host in MEDIA_PROXY_HOSTS
-        or host.endswith(".redgifs.com")
-        or host.endswith(".redd.it")
-    )
+    return host in MEDIA_PROXY_HOSTS or host.endswith(".redgifs.com") or host.endswith(".redd.it")
 
 
 @app.api_route("/api/media-proxy", methods=["GET", "HEAD"])
@@ -660,7 +666,7 @@ USERSCRIPT_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "user
 def userscript(request: Request):
     """Browser userscript (Tampermonkey/Violentmonkey), pre-filled with this agent's address. Holds no secrets."""
     base = str(request.base_url).rstrip("/")
-    with open(USERSCRIPT_FILE) as f:
+    with open(USERSCRIPT_FILE, encoding="utf-8") as f:
         script = f.read()
     script = (
         script.replace("__AGENT_URL__", base)

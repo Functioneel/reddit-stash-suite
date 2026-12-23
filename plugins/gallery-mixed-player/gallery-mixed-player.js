@@ -22,6 +22,37 @@
     return URL.createObjectURL(blob);
   }
 
+  // MP4Box.js is shipped gzip-compressed in mp4box.gzip.js and only decoded/evaluated when an
+  // external clip actually needs MSE playback. Saves ~145 KB of script parse on every Stash page.
+  let mp4BoxPromise = null;
+  function ensureMp4Box() {
+    const existing = window.MP4Box || (typeof MP4Box !== "undefined" ? MP4Box : null);
+    if (existing) return Promise.resolve(existing);
+    if (mp4BoxPromise) return mp4BoxPromise;
+    const encoded = window.__GMP_MP4BOX_GZIP_B64 || "";
+    if (!encoded || typeof DecompressionStream === "undefined") {
+      return Promise.reject(new Error("MP4Box unavailable"));
+    }
+    mp4BoxPromise = Promise.resolve()
+      .then(async function () {
+        const binary = atob(encoded);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+        const code = await new Response(stream).text();
+        // CSP allows 'unsafe-eval'; evaluate only when external video playback starts.
+        (0, eval)(code);
+        const lib = window.MP4Box || (typeof MP4Box !== "undefined" ? MP4Box : null);
+        if (!lib) throw new Error("MP4Box failed to initialize");
+        return lib;
+      })
+      .catch(function (err) {
+        mp4BoxPromise = null;
+        throw err;
+      });
+    return mp4BoxPromise;
+  }
+
   // Remux an external MP4 into a continuously-extended MediaSource timeline using MP4Box.js.
   // Concatenating multiple timestamp-shifted copies avoids the native loop seek stutter.
   function startMsePlayback(session, buffer, onReady, onError) {
@@ -420,7 +451,7 @@
   `;
 
   const GALLERY_QUERY = `
-    query($id: ID!) {
+    query($id: ID!, $galleryId: ID!) {
       findGallery(id: $id) {
         id
         title
@@ -434,6 +465,19 @@
           files { id }
           tags { id name }
           paths { stream screenshot preview }
+        }
+      }
+      findImages(
+        image_filter: { galleries: { value: [$galleryId], modifier: INCLUDES } }
+        filter: { per_page: -1 }
+      ) {
+        images {
+          id
+          title
+          o_counter
+          tags { id name }
+          paths { image thumbnail }
+          visual_files { ... on ImageFile { path } }
         }
       }
     }
@@ -608,26 +652,9 @@
 
   async function loadGalleryMedia(galleryId) {
     const safeId = String(galleryId).replace(/[^0-9]/g, "");
-    const [galleryData, imagesData] = await Promise.all([
-      graphql(GALLERY_QUERY, { id: String(galleryId) }),
-      graphql(
-        `query {
-          findImages(
-            image_filter: { galleries: { value: ["${safeId}"], modifier: INCLUDES } }
-            filter: { per_page: -1 }
-          ) {
-            images {
-              id
-              title
-              o_counter
-              tags { id name }
-              paths { image thumbnail }
-              visual_files { ... on ImageFile { path } }
-            }
-          }
-        }`
-      ),
-    ]);
+    // One GraphQL round trip instead of two per gallery.
+    const galleryData = await graphql(GALLERY_QUERY, { id: String(galleryId), galleryId: safeId });
+    const imagesData = { findImages: { images: (galleryData.findImages && galleryData.findImages.images) || [] } };
 
     const gallery = galleryData.findGallery || {};
     const imageCompanions = {};
@@ -834,38 +861,8 @@
       [startClimaxSession]
     );
 
-    // Detect O increments (sceneAddO / imageIncrementO) from this tab and end the session.
-    React.useEffect(
-      function () {
-        const originalFetch = window.fetch.bind(window);
-        window.fetch = function (input, init) {
-          const promise = originalFetch(input, init);
-          try {
-            const url = typeof input === "string" ? input : input && input.url;
-            const method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
-            const body = init && typeof init.body === "string" ? init.body : "";
-            if (
-              url &&
-              String(url).indexOf("/graphql") !== -1 &&
-              method === "POST" &&
-              /\b(sceneAddO|imageIncrementO)\b/.test(body)
-            ) {
-              promise.then(
-                function () {
-                  stopClimaxSession();
-                },
-                function () {}
-              );
-            }
-          } catch (err) {}
-          return promise;
-        };
-        return function () {
-          window.fetch = originalFetch;
-        };
-      },
-      [stopClimaxSession]
-    );
+    // O mutations in this player use graphqlXhr and call stopClimaxSession directly after the
+    // event is sent; no global window.fetch monkey-patch is needed.
     const videoBlobCacheRef = React.useRef(new Map());
     const activeBlobSrcRef = React.useRef(null);
     const videoJobsRef = React.useRef(new Map());
@@ -874,9 +871,10 @@
     const videoDisposedRef = React.useRef(false);
     const imageCacheRef = React.useRef(new Map());
     const galleryMediaCacheRef = React.useRef(new Map());
-    const preloadLimitRef = React.useRef(6);
-    preloadLimitRef.current = isConstrainedViewport() ? 2 : Math.max(6, preloadCount + 4);
-    const VIDEO_FETCH_CONCURRENCY = 4;
+    const preloadLimitRef = React.useRef(2);
+    preloadLimitRef.current = isConstrainedViewport() ? 1 : 2;
+    const VIDEO_FETCH_CONCURRENCY = 3;
+    const videoBufferBytesLimit = isConstrainedViewport() ? 12 * 1024 * 1024 : 32 * 1024 * 1024;
 
     const clearVideoBlobCache = React.useCallback(function () {
       for (const url of videoBlobCacheRef.current.values()) {
@@ -889,16 +887,22 @@
     }, []);
 
     const cacheVideoBuffer = React.useCallback(function (src, buffer) {
+      if (!buffer || buffer.byteLength > videoBufferBytesLimit) return;
       const cache = videoBufferCacheRef.current;
       cache.delete(src);
       cache.set(src, buffer);
-      const limit = isConstrainedViewport() ? 2 : 3;
-      while (cache.size > limit) {
+      const limit = isConstrainedViewport() ? 1 : 2;
+      let totalBytes = 0;
+      for (const cached of cache.values()) totalBytes += cached.byteLength || 0;
+      while (cache.size > limit || totalBytes > videoBufferBytesLimit) {
         const oldest = cache.keys().next().value;
-        if (oldest === src) break;
+        if (oldest === src && cache.size === 1) break;
+        const removed = cache.get(oldest);
         cache.delete(oldest);
+        totalBytes -= (removed && removed.byteLength) || 0;
+        if (cache.size === 0) break;
       }
-    }, []);
+    }, [videoBufferBytesLimit]);
 
     const switchActiveSlot = React.useCallback(function (slot) {
       activeSlotRef.current = slot;
@@ -971,6 +975,8 @@
         const promise = fetch(src, controller ? { signal: controller.signal } : undefined)
           .then(function (response) {
             if (!response.ok) throw new Error("HTTP " + response.status);
+            const length = Number(response.headers && response.headers.get && response.headers.get("content-length"));
+            if (Number.isFinite(length) && length > 20 * 1024 * 1024) return null;
             return response.arrayBuffer();
           })
           .then(function (buffer) {
@@ -1011,6 +1017,14 @@
           throw err;
         });
         cache.set(key, promise);
+        while (cache.size > 24) {
+          const oldest = cache.keys().next().value;
+          if (oldest === key) break;
+          cache.delete(oldest);
+        }
+      } else {
+        cache.delete(key);
+        cache.set(key, promise);
       }
       if (consume) cache.delete(key);
       return promise;
@@ -1024,7 +1038,8 @@
       const cache = videoBlobCacheRef.current;
       cache.delete(src);
       cache.set(src, url);
-      while (cache.size > preloadLimitRef.current) {
+      const maxBlobUrls = isConstrainedViewport() ? 1 : 2;
+      while (cache.size > maxBlobUrls) {
         // Never revoke the blob URL currently playing, or mobile playback dies at loop/seek.
         const active = activeBlobSrcRef.current;
         let evicted = false;
@@ -1305,7 +1320,7 @@
             if (climax.sceneId) {
               sendClimaxHeartbeat(forcedState);
             }
-          }, 5000);
+          }, 15000);
         } else {
           climax.sceneId = null;
           if (climax.timer) {
@@ -2122,7 +2137,7 @@
         const gecko = isGeckoBrowser();
         const currentItem = items[itemIndex] || null;
         const currentIsVideo = !!(currentItem && currentItem.type === "video");
-        const imageCacheLimit = constrained ? 12 : 200;
+        const imageCacheLimit = constrained ? 12 : 24;
         const videoCandidates = [];
         function preloadImage(src, limitOverride) {
           if (!src || imageCacheRef.current.has(src)) return;
@@ -2159,8 +2174,9 @@
           }
         }
         for (let i = itemIndex + 1; i < Math.min(items.length, itemIndex + 4); i++) {
-          // On phones while a video plays, only preload lightweight thumbnails.
-          preloadItem(items[i], constrained && currentIsVideo);
+          // Upcoming items only need lightweight thumbnails/posters; the current image is
+          // loaded by the browser once it becomes visible.
+          preloadItem(items[i], true);
         }
         const prefetchDelay = constrained ? (currentIsVideo ? 800 : 200) : 150;
         const timer = setTimeout(async function () {
@@ -2192,8 +2208,8 @@
           );
           if (cancelled) return;
           const maxVideos = constrained
-            ? Math.max(1, Math.min(2, preloadCount))
-            : Math.max(1, Math.min(3, preloadCount + 1));
+            ? Math.max(1, Math.min(1, preloadCount))
+            : Math.max(1, Math.min(2, preloadCount + 1));
           const seen = new Set();
           let queued = 0;
           for (const item of videoCandidates) {
@@ -2356,55 +2372,68 @@
             bufferPromise = fetch(mediaSrc, controller ? { signal: controller.signal } : undefined).then(
               function (response) {
                 if (!response.ok) throw new Error("HTTP " + response.status);
+                const length = Number(response.headers && response.headers.get && response.headers.get("content-length"));
+                if (Number.isFinite(length) && length > 64 * 1024 * 1024) {
+                  throw new Error("Clip too large for in-memory MSE playback");
+                }
                 return response.arrayBuffer();
               }
             );
           }
+          function playBufferAsBlob(buffer) {
+            if (cancelled || session.cancelled || !session.video) return;
+            const blobUrl = URL.createObjectURL(new Blob([buffer], { type: "video/mp4" }));
+            session.url = blobUrl;
+            session.objectUrl = blobUrl;
+            session.seamless = false;
+            session.video.src = blobUrl;
+            setExternalVideoSrc({ key: mediaSrc, url: blobUrl });
+            setVideoLoading(false);
+          }
           bufferPromise
             .then(function (buffer) {
               if (cancelled || session.cancelled) return;
-              const hasMse =
-                typeof window.MediaSource !== "undefined" &&
-                (window.MP4Box || (typeof MP4Box !== "undefined" ? MP4Box : null));
-              if (hasMse && session.video) {
-                try {
-                  attachMseVideo(
-                    session,
-                    session.video,
-                    buffer,
-                    function () {
-                      if (!session.cancelled) setVideoLoading(false);
-                    },
-                    function (message) {
-                      if (session.cancelled) return;
-                      startProxyFallback();
-                      if (session.proxy) return;
-                      setVideoError(message);
-                      setVideoLoading(false);
-                    }
-                  );
-                  session.seamless = true;
-                  setExternalVideoSrc({ key: mediaSrc, url: session.url });
-                  setVideoLoading(false);
-                  return;
-                } catch (err) {
-                  if (session.objectUrl) {
-                    try {
-                      URL.revokeObjectURL(session.objectUrl);
-                    } catch (e) {}
-                    session.objectUrl = null;
-                    session.url = null;
-                  }
-                }
+              if (typeof window.MediaSource === "undefined" || !session.video) {
+                playBufferAsBlob(buffer);
+                return;
               }
-              if (!session.video) return;
-              const blobUrl = URL.createObjectURL(new Blob([buffer], { type: "video/mp4" }));
-              session.url = blobUrl;
-              session.objectUrl = blobUrl;
-              session.seamless = false;
-              session.video.src = blobUrl;
-              setExternalVideoSrc({ key: mediaSrc, url: blobUrl });
-              setVideoLoading(false);
+              return ensureMp4Box()
+                .then(function () {
+                  if (cancelled || session.cancelled || !session.video) return;
+                  try {
+                    attachMseVideo(
+                      session,
+                      session.video,
+                      buffer,
+                      function () {
+                        if (!session.cancelled) setVideoLoading(false);
+                      },
+                      function (message) {
+                        if (session.cancelled) return;
+                        startProxyFallback();
+                        if (session.proxy) return;
+                        setVideoError(message);
+                        setVideoLoading(false);
+                      }
+                    );
+                    session.seamless = true;
+                    setExternalVideoSrc({ key: mediaSrc, url: session.url });
+                    setVideoLoading(false);
+                  } catch (err) {
+                    if (session.objectUrl) {
+                      try {
+                        URL.revokeObjectURL(session.objectUrl);
+                      } catch (e) {}
+                      session.objectUrl = null;
+                      session.url = null;
+                    }
+                    playBufferAsBlob(buffer);
+                  }
+                })
+                .catch(function () {
+                  // Decompression/eval unavailable: plain blob playback still works.
+                  playBufferAsBlob(buffer);
+                });
             })
             .catch(function (err) {
               if (cancelled || session.cancelled) return;
@@ -2579,6 +2608,8 @@
               if (response.ok) buffer = await response.arrayBuffer();
             }
             if (!buffer || entry.disposed || session.cancelled) return;
+            await ensureMp4Box();
+            if (entry.disposed || session.cancelled) return;
             videoEl.muted = true;
             videoEl.playsInline = true;
             videoEl.setAttribute("playsinline", "");
@@ -2608,6 +2639,14 @@
             entry.url = session.url;
           } catch (err) {
             entry.failed = true;
+            if (entry.adopted && session.fallback) {
+              session.fallback();
+              if (session.proxy) return;
+            }
+            if (entry.adopted) {
+              setVideoError(errorMessage(err));
+              setVideoLoading(false);
+            }
           }
         })();
 

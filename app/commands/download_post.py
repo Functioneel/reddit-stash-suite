@@ -22,7 +22,7 @@ from app.commands.download import (
     short_error,
 )
 from app.commands.import_reddit import import_files, media_kind
-from app.commands.placeholders import ensure_companion_scenes, update_gallery_scenes_after_download
+from app.commands.placeholders import update_gallery_scenes_after_download
 from app.database.database import SessionLocal
 from app.database.models import DownloadedFile, RedditPost, RedditSource
 from app.providers.reddit.rss import login_cookie_status
@@ -402,12 +402,11 @@ def sync_gallery(stash, db, post, files, performer_id):
         }
         print(f"Created gallery {gallery_id}: {title}")
 
-    companion_ids = []
     if image_ids:
         stash.add_gallery_images(gallery_id, image_ids)
-        companion_ids = ensure_companion_scenes(stash, gallery, title, post.url, image_ids)
-    # Link real video scenes + image companions and remove/destroy external placeholder scenes.
-    update_gallery_scenes_after_download(stash, gallery, gallery_id, scene_ids, companion_ids)
+    # Link real video scenes and remove external placeholder scenes. Climax companion scenes for
+    # images are created lazily by gallery-mixed-player on the first O event.
+    update_gallery_scenes_after_download(stash, gallery, gallery_id, scene_ids)
 
     linked = {str(p["id"]) for p in (gallery or {}).get("performers") or []}
     if performer_id and performer_id not in linked:
@@ -417,11 +416,7 @@ def sync_gallery(stash, db, post, files, performer_id):
         stash.update_gallery_photographer(gallery_id, photographer)
 
     favorite_tag = next(
-        (
-            tag
-            for tag in (gallery or {}).get("tags") or []
-            if str(tag.get("name") or "").lower() == "favorite"
-        ),
+        (tag for tag in (gallery or {}).get("tags") or [] if str(tag.get("name") or "").lower() == "favorite"),
         None,
     )
     for file in files:
