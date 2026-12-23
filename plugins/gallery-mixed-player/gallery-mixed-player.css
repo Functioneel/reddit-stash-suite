@@ -32,7 +32,7 @@
 
 /* Gecko/Android: drop the full-screen ambient layer while a video is playing so compositing
    only touches the video surface (removes residual decode/composite micro-stutter). */
-.gallery-mixed-player-video-playing .gallery-mixed-player-backdrop {
+.gallery-mixed-player-gecko.gallery-mixed-player-video-playing .gallery-mixed-player-backdrop {
   opacity: 0;
 }
 
@@ -147,6 +147,12 @@ body.gallery-mixed-player-active #sm-button {
 
 .gallery-mixed-player-slide-pending {
   opacity: 0;
+}
+/* Blink/Chrome Android: opacity 0->1 on a video ancestor promotes/re-blends the video layer and
+   can flash black for a frame. Hide with visibility instead; poster/peek covers until first frame. */
+.gallery-mixed-player:not(.gallery-mixed-player-gecko) .gallery-mixed-player-slide-pending {
+  opacity: 1;
+  visibility: hidden;
 }
 
 .gallery-mixed-player-media {

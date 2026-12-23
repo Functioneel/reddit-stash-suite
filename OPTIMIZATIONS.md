@@ -248,3 +248,25 @@ decoder sessions competing**, plus the old local loop mechanism.
   do background work only after the first frame + idle; keep the main thread quiet during playback;
   reveal only after a painted frame; prefer static files over Python streaming; keep prep and
   playback paths separate.**
+- **Gallery video import format: 60 fps H.264 High 4.2, yuv420p limited-range (tv) bt709, AAC stereo
+  128k, MP4 `+faststart`.** All 333 Reddit gallery video files (113 min, ~4.5 GB) were re-encoded
+  with local `C:\Users\Rick\.stash\ffmpeg.exe` **ffmpeg 8.1.3** (not PATH ffmpeg 9) + RTX 3060
+  NVENC. Working recipe:
+  `-vf "scale=w='if(gte(iw,ih),min(1920,iw),-2)':h='if(gte(iw,ih),-2,min(1920,ih))':in_range=auto:out_range=tv:flags=bicubic,format=yuv420p,fps=60"`
+  `-c:v h264_nvenc -preset p2 -tune hq -rc vbr -cq 22 -b:v 0 -maxrate 7M -bufsize 14M -profile:v high -level 4.2 -pix_fmt yuv420p -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709 -g 120 -bf 0 -c:a aac -b:a 128k -ar 44100 -ac 2 -movflags +faststart`.
+  Scale/range before `fps=60` so 30 fps sources are filtered once; cap long side at 1920 to stay
+  inside level 4.2 (2336-wide clips failed NVENC and fell back to slow x264); `-bf 0` and `p2`
+  gave the best speed/quality balance (`p1` only ~2% faster, `p6` ~10x slower). On the RTX 3060
+  this ran ~9-10x realtime single-process; the Celeron NUC is far too slow for batch transcoding.
+  Originals backup: `/mnt/4tb/mappie-reddit-originals.tar`. After replacing files run Stash
+  `metadataScan` on `/mnt/4tb/mappie/Reddit` with `rescan:true` and all `scanGenerate*:false`.
+  Scene 2766 measured ~16.9 ms mean / 16.5 ms median frame interval at 60 fps (vs ~20 ms 50 fps),
+  hardware decoder `renderFps=60`, `discard=0-1`. One non-gallery Reddit scene
+  (`/Reddit/reddit/Functioneel/11gkjke ftv1khzpvela1.mp4`) was intentionally left unchanged.
+- **Chrome Android black flickers** were video-element/layer churn, separate from Gecko MSE:
+  disable the hidden standby loop swap on Blink (native `<video loop>` loops fine there), keep one
+  persistent local `<video>` key across consecutive local clips instead of remounting per swipe,
+  hide pending slides with `visibility:hidden` instead of ancestor `opacity:0`, and restrict the
+  backdrop `opacity:0` hide to Gecko (`.gallery-mixed-player-gecko`). Verified with rapid
+  screenshots across swipes: no near-black stage frames (brightness steady ~110); both Iceraven
+  and Chrome reported smooth playback after the 60 fps + player changes.

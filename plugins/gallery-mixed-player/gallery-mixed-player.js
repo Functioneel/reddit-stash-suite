@@ -4140,7 +4140,9 @@
     function scheduleLocalStandby() {
       const key = localLoopCandidateRef.current;
       if (!key || !media || media.key !== key || localStandbyFor === key) return;
-      if (media.heavyDecode || media.useMse) return;
+      // Blink/Chrome loops native <video> seamlessly; a second hidden standby element only
+      // toggles layer visibility at the boundary and shows black frames there.
+      if (!isGeckoConstrained() || media.heavyDecode || media.useMse) return;
       if (localStandbyTimerRef.current) return;
       const arm = function () {
         localStandbyTimerRef.current = null;
@@ -4321,6 +4323,7 @@
       {
         className:
           "gallery-mixed-player" +
+          (isGeckoConstrained() ? " gallery-mixed-player-gecko" : "") +
           (menuOpen ? " gallery-mixed-player-menu-open" : "") +
           // Keep the dim ambient backdrop visible while a transition peek is still on screen
           // (Gecko play can fire before the peek image paints); hide it once playback is revealed.
@@ -4594,7 +4597,17 @@
           h(
             "div",
             {
-              key: media.type === "video" && media.external ? "external-video-slide" : media.key,
+              // Keep one persistent native <video> across consecutive local clips on Blink so
+              // swipes update src in place instead of destroying/recreating the video surface
+              // (which exposes black compositor frames on Chrome Android).
+              key:
+                media.type === "video"
+                  ? media.external
+                    ? "external-video-slide"
+                    : media.useMse
+                      ? media.key
+                      : "local-video-slide"
+                  : media.key,
               ref: slideRef,
               className:
                 "gallery-mixed-player-slide" +
