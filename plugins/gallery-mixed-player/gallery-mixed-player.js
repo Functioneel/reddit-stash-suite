@@ -49,6 +49,12 @@
         try {
           mediaSource.endOfStream();
         } catch (err) {}
+        if (!session.ready) {
+          // Start playback only once every MSE segment is appended and the stream is closed;
+          // starting while source buffers are still updating causes mobile stutter.
+          session.ready = true;
+          onReady();
+        }
       }
     }
 
@@ -74,17 +80,6 @@
           }
           if (item.init) info.initDone = true;
           if (item.isLast) info.isLast = true;
-          if (!session.ready) {
-            const allInit =
-              Object.keys(infos).length > 0 &&
-              Object.keys(infos).every(function (key) {
-                return infos[key].initDone;
-              });
-            if (allInit) {
-              session.ready = true;
-              onReady();
-            }
-          }
           pump(id);
           checkDone();
         },
