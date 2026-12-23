@@ -379,7 +379,7 @@
     const [loading, setLoading] = React.useState(true);
     const [error, setError] = React.useState(null);
     const [finished, setFinished] = React.useState(false);
-    const [videoSrc, setVideoSrc] = React.useState(null);
+    const [externalVideoSrc, setExternalVideoSrc] = React.useState({ key: null, url: null });
     const [videoLoading, setVideoLoading] = React.useState(false);
     const [videoError, setVideoError] = React.useState(null);
     const [needsPlayClick, setNeedsPlayClick] = React.useState(false);
@@ -811,6 +811,17 @@
     );
 
     const media = items[itemIndex] || null;
+    // Derive the video source synchronously from this item, never reuse the previous video's URL
+    // for even one render (that caused an aborted load/play and start stutter).
+    const videoSrc =
+      media && media.type === "video"
+        ? !media.external
+          ? media.src
+          : externalVideoSrc.key === media.src &&
+              videoBlobCacheRef.current.get(media.src) === externalVideoSrc.url
+            ? externalVideoSrc.url
+            : null
+        : null;
 
     React.useEffect(
       function () {
@@ -1249,11 +1260,21 @@
     const setSlideStyle = React.useCallback(function (x, y, animate, opacity) {
       const node = slideRef.current;
       if (!node) return;
+      if (node._gmpWillChangeTimer) clearTimeout(node._gmpWillChangeTimer);
       node.style.transition = animate
         ? "transform 220ms cubic-bezier(0.22, 0.61, 0.36, 1), opacity 180ms ease"
         : "none";
       node.style.transform = "translate3d(" + x + "px," + y + "px,0)";
       node.style.opacity = opacity == null ? "1" : String(opacity);
+      if (x !== 0 || y !== 0) {
+        node.style.willChange = "transform, opacity";
+      } else if (animate) {
+        node._gmpWillChangeTimer = setTimeout(function () {
+          node.style.willChange = "";
+        }, 240);
+      } else {
+        node.style.willChange = "";
+      }
     }, []);
 
     React.useEffect(
@@ -1483,9 +1504,13 @@
       function () {
         if (!galleries.length || !preloadCount) return undefined;
         let cancelled = false;
-        function preloadItem(item) {
+        const constrained =
+          (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) ||
+          (window.innerWidth || 0) <= 820;
+        function preloadItem(item, allowImages, allowVideos) {
           if (!item) return;
           if (item.type === "image") {
+            if (!allowImages) return;
             if (imageCacheRef.current.has(item.src)) return;
             const image = new Image();
             image.decoding = "async";
@@ -1496,11 +1521,14 @@
               imageCacheRef.current.delete(oldestKey);
             }
           } else if (item.type === "video" && item.external) {
+            if (!allowVideos) return;
             prefetchVideo(item.src);
           }
         }
         for (let i = itemIndex + 1; i < Math.min(items.length, itemIndex + 4); i++) {
-          preloadItem(items[i]);
+          // On phones: preload nearby images but never download upcoming videos in the background;
+          // concurrent blob downloads caused playback stutter and memory pressure on mobile.
+          preloadItem(items[i], true, !constrained);
         }
         const timer = setTimeout(async function () {
           const end = Math.min(galleries.length, galleryIndex + 1 + preloadCount);
@@ -1516,7 +1544,7 @@
                 if (cancelled) return;
                 for (const item of media.items) {
                   if (cancelled) return;
-                  preloadItem(item);
+                  preloadItem(item, !constrained, !constrained);
                 }
               } catch (err) {
                 // Prefetch failures are harmless; the media will load when navigated to.
@@ -1528,7 +1556,7 @@
               return worker();
             })
           );
-        }, 50);
+        }, constrained ? 350 : 50);
         return function () {
           cancelled = true;
           clearTimeout(timer);
@@ -1540,8 +1568,6 @@
     React.useEffect(
       function () {
         let cancelled = false;
-        let objectUrl = null;
-        setVideoSrc(null);
         setVideoLoading(false);
         setVideoError(null);
         setNeedsPlayClick(false);
@@ -1551,7 +1577,6 @@
         }
         if (!media.external) {
           activeBlobSrcRef.current = null;
-          setVideoSrc(media.src);
           return function () {};
         }
         // External placeholder videos (v.redd.it etc.) are fetched as a blob because Stash's CSP
@@ -1562,14 +1587,14 @@
           // Refresh LRU position so prefetching doesn't evict what is playing right now.
           videoBlobCacheRef.current.delete(media.src);
           videoBlobCacheRef.current.set(media.src, cachedUrl);
-          setVideoSrc(cachedUrl);
+          setExternalVideoSrc({ key: media.src, url: cachedUrl });
           return function () {};
         }
         setVideoLoading(true);
         requestVideoBlob(media.src, true)
           .then(function (url) {
             if (cancelled) return;
-            setVideoSrc(url);
+            setExternalVideoSrc({ key: media.src, url: url });
             setVideoLoading(false);
           })
           .catch(function (err) {
