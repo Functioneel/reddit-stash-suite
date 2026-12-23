@@ -671,6 +671,7 @@
     const [downloadMessage, setDownloadMessage] = React.useState(null);
     const [menuOpen, setMenuOpen] = React.useState(false);
     const [peek, setPeek] = React.useState(null);
+    const [slideVisible, setSlideVisible] = React.useState(true);
     const [preloadCount, setPreloadCount] = React.useState(function () {
       try {
         const stored = Number(window.localStorage.getItem(PRELOAD_KEY));
@@ -689,6 +690,8 @@
     const videoPrefetchJobsRef = React.useRef(new Map());
     const peekTokenRef = React.useRef(0);
     const peekClearTimerRef = React.useRef(null);
+    const peekRef = React.useRef(null);
+    peekRef.current = peek;
     const climaxRef = React.useRef({
       configured: false,
       baseUrl: "",
@@ -1187,16 +1190,22 @@
     const media = items[itemIndex] || null;
     // Derive the video source synchronously from this item, never reuse the previous video's URL
     // for even one render (that caused an aborted load/play and start stutter).
+    const proxyFallbackOff = !!(
+      videoSessionRef.current && videoSessionRef.current.fallbackUsed
+    );
+    const geckoProxyEnabled = isGeckoBrowser() && !proxyFallbackOff;
     const videoSrc =
       media && media.type === "video"
         ? !media.external
           ? media.src
-          : externalVideoSrc.key === media.src &&
-              videoSessionRef.current &&
-              videoSessionRef.current.key === media.src &&
-              videoSessionRef.current.url === externalVideoSrc.url
-            ? externalVideoSrc.url
-            : null
+          : geckoProxyEnabled
+            ? "/gmp-proxy?url=" + encodeURIComponent(media.src)
+            : externalVideoSrc.key === media.src &&
+                videoSessionRef.current &&
+                videoSessionRef.current.key === media.src &&
+                videoSessionRef.current.url === externalVideoSrc.url
+              ? externalVideoSrc.url
+              : null
         : null;
 
     React.useEffect(
@@ -1676,15 +1685,29 @@
       }, 240);
     }, []);
 
-    React.useEffect(
+    const revealCurrent = React.useCallback(function () {
+      peekTokenRef.current++;
+      setSlideVisible(true);
+      setPeek(null);
+    }, []);
+
+    React.useLayoutEffect(
       function () {
         gestureRef.current = null;
-        peekTokenRef.current++;
         if (peekClearTimerRef.current) {
           clearTimeout(peekClearTimerRef.current);
           peekClearTimerRef.current = null;
         }
-        setPeek(null);
+        const currentPeek = peekRef.current;
+        const keepPeek = !!(media && currentPeek && currentPeek.item && currentPeek.item.key === media.key);
+        if (keepPeek) {
+          // Keep the target's poster/thumbnail visible until the new slide has a real frame.
+          setSlideVisible(false);
+        } else {
+          peekTokenRef.current++;
+          setPeek(null);
+          setSlideVisible(true);
+        }
         setSlideStyle(0, 0, false, 1);
       },
       [media, itemIndex, galleryIndex, setSlideStyle]
@@ -2046,6 +2069,8 @@
             const src = thumbnailsOnly ? item.thumb || item.src : item.src;
             if (src) preloadImage(src);
           } else if (item.type === "video" && item.external) {
+            // Peek/poster must be ready before a swipe so the transition never flashes black.
+            if (item.poster) preloadImage(item.poster);
             videoCandidates.push(item);
           }
         }
@@ -2258,10 +2283,10 @@
           const proxyUrl = "/gmp-proxy?url=" + encodeURIComponent(mediaSrc);
           session.proxy = true;
           session.url = proxyUrl;
-          session.readyEvent = false;
+          session.readyEvent = true;
           session.fallback = startFetchMse;
           setExternalVideoSrc({ key: mediaSrc, url: proxyUrl });
-          setVideoLoading(true);
+          setVideoLoading(false);
         } else {
           startFetchMse();
         }
@@ -2294,37 +2319,66 @@
       [media, itemIndex, galleryIndex, clearVideoBlobCache]
     );
 
-    // Gecko proxy streams: wait briefly for a forward buffer before starting playback,
-    // avoiding the initial stutter right after transitioning to the following video.
+    // Keep the poster/peek layered on top until the new video has actually presented a frame.
+    // Revealing on loadeddata/canplay/play is too early on Android Gecko: the decoder can take
+    // another 100-200ms to paint, during which the video area flashes black.
     React.useEffect(
       function () {
         const video = videoRef.current;
-        const activeSession = videoSessionRef.current;
-        if (!video || !videoSrc || !activeSession || !activeSession.proxy || activeSession.readyEvent) {
+        if (!media || media.type !== "video" || !video || !videoSrc || slideVisible) {
           return undefined;
         }
         let finished = false;
+        let frameHandle = null;
+        let raf1 = null;
+        let raf2 = null;
         const finish = function () {
-          if (finished || activeSession.cancelled) return;
+          if (finished) return;
           finished = true;
-          activeSession.readyEvent = true;
-          setVideoLoading(false);
+          revealCurrent();
         };
-        const onCanPlay = function () {
-          finish();
+        const hasFrameCallback = typeof video.requestVideoFrameCallback === "function";
+        const requestFrame = function () {
+          if (!hasFrameCallback || finished || frameHandle != null) return;
+          try {
+            frameHandle = video.requestVideoFrameCallback(function () {
+              frameHandle = null;
+              finish();
+            });
+          } catch (err) {}
         };
-        video.addEventListener("canplay", onCanPlay);
-        const poll = setInterval(function () {
-          if (video.readyState >= 3) finish();
-        }, 80);
-        const timeout = setTimeout(finish, 1800);
+        const onPlaying = function () {
+          if (finished) return;
+          if (hasFrameCallback) {
+            requestFrame();
+            return;
+          }
+          // Fallback for browsers without requestVideoFrameCallback: let two animation
+          // frames pass so the first decoded frame is on screen before removing the poster.
+          if (raf1) cancelAnimationFrame(raf1);
+          if (raf2) cancelAnimationFrame(raf2);
+          raf1 = requestAnimationFrame(function () {
+            raf2 = requestAnimationFrame(finish);
+          });
+        };
+        requestFrame();
+        video.addEventListener("playing", onPlaying);
+        if (video.readyState >= 3 && !video.paused) onPlaying();
+        const timeout = setTimeout(finish, 2500);
         return function () {
-          video.removeEventListener("canplay", onCanPlay);
-          clearInterval(poll);
+          finished = true;
+          video.removeEventListener("playing", onPlaying);
+          if (frameHandle != null && typeof video.cancelVideoFrameCallback === "function") {
+            try {
+              video.cancelVideoFrameCallback(frameHandle);
+            } catch (err) {}
+          }
+          if (raf1) cancelAnimationFrame(raf1);
+          if (raf2) cancelAnimationFrame(raf2);
           clearTimeout(timeout);
         };
       },
-      [videoSrc]
+      [media, videoSrc, slideVisible, revealCurrent]
     );
 
     React.useEffect(
@@ -2663,7 +2717,12 @@
           peek &&
             h(
               "div",
-              { className: "gallery-mixed-player-slide gallery-mixed-player-peek", "aria-hidden": "true" },
+              {
+                className:
+                  "gallery-mixed-player-slide gallery-mixed-player-peek" +
+                  (!slideVisible ? " gallery-mixed-player-peek-on-top" : ""),
+                "aria-hidden": "true",
+              },
               peek.item.type === "image"
                 ? h("img", {
                     src: peek.item.thumb || peek.item.src,
@@ -2685,7 +2744,9 @@
             {
               key: media.key,
               ref: slideRef,
-              className: "gallery-mixed-player-slide",
+              className:
+                "gallery-mixed-player-slide" +
+                (slideVisible ? "" : " gallery-mixed-player-slide-pending"),
             },
             media.type === "image"
               ? h("img", {
@@ -2693,6 +2754,7 @@
                   alt: media.title,
                   className: "gallery-mixed-player-media",
                   draggable: false,
+                  onLoad: revealCurrent,
                   onDragStart: function (event) {
                     event.preventDefault();
                   },
@@ -2704,6 +2766,7 @@
                     allow: "autoplay; fullscreen; encrypted-media",
                     allowFullScreen: true,
                     frameBorder: 0,
+                    onLoad: revealCurrent,
                   })
                 : media.external && videoError
                   ? h(
@@ -2775,6 +2838,7 @@
                           activeSession.fallback();
                           return;
                         }
+                        revealCurrent();
                         setVideoError("video playback failed");
                       },
                     }),
