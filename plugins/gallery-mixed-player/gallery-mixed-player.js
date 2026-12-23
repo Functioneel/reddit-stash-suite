@@ -297,6 +297,7 @@
       .filter((item) => item.src);
 
     const scenes = (gallery.scenes || [])
+      .filter((scene) => (scene.files || []).length > 0)
       .slice()
       .sort((a, b) => Number(a.id) - Number(b.id))
       .map((scene) => ({
@@ -394,6 +395,21 @@
       }
     }, []);
 
+    const startClimaxSession = React.useCallback(async function () {
+      const climax = climaxRef.current;
+      if (climax.startRequested || climax.stopRequested) return;
+      climax.startRequested = true;
+      // Server-side RPC path (works when Climax is reachable from the Stash host).
+      for (const pluginId of ["reddit-stash-agent-custom", "reddit-stash-agent"]) {
+        try {
+          await runPluginOperation(pluginId, { mode: "climax_session", action: "start" });
+          return;
+        } catch (err) {
+          // try next plugin id; WebSocket start_session is also attempted
+        }
+      }
+    }, []);
+
     const stopClimaxSession = React.useCallback(async function () {
       const climax = climaxRef.current;
       if (climax.stopRequested) return;
@@ -468,6 +484,7 @@
             climaxRef.current.httpUrl = base;
             climaxRef.current.url =
               base.replace(/^http/i, "ws") + "/ws" + (token ? "?token=" + encodeURIComponent(token) : "");
+            startClimaxSession();
             connect();
           } catch (err) {
             // Climax Bridge not configured / not reachable; ignore.
@@ -490,7 +507,7 @@
           climax.sceneId = null;
         };
       },
-      [sendClimaxHeartbeat]
+      [sendClimaxHeartbeat, startClimaxSession]
     );
 
     // Detect O increments (sceneAddO / imageIncrementO) from this tab and end the session.
