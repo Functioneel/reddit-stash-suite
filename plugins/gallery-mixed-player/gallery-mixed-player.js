@@ -333,6 +333,100 @@
     const videoRef = React.useRef(null);
     const containerRef = React.useRef(null);
     const loadTokenRef = React.useRef(0);
+    const climaxRef = React.useRef({
+      ws: null,
+      url: null,
+      sceneId: null,
+      timer: null,
+      tabId: "gallery_player_" + Math.random().toString(36).slice(2) + Date.now().toString(36),
+    });
+
+    const sendClimaxHeartbeat = React.useCallback(function (stateOverride) {
+      const climax = climaxRef.current;
+      if (!climax.sceneId || !climax.ws || climax.ws.readyState !== 1) return;
+      const video = videoRef.current;
+      let state = stateOverride;
+      if (!state) {
+        if (!video) state = "idle";
+        else state = !video.paused && !video.ended && video.readyState >= 2 ? "playing" : "paused";
+      }
+      try {
+        climax.ws.send(
+          JSON.stringify({
+            type: "heartbeat",
+            source: "stash",
+            tab_id: climax.tabId,
+            scene_id: climax.sceneId,
+            video: { state: state, current_time: video ? video.currentTime || 0 : 0 },
+            sent_at: Date.now(),
+          })
+        );
+      } catch (err) {}
+    }, []);
+
+    // Report scene playback from the gallery player to Climax Bridge's WebSocket endpoint
+    // so Climax sessions/stats include videos watched inside Gallery Mixed Player.
+    React.useEffect(
+      function () {
+        let closed = false;
+        let reconnectTimer = null;
+        function connect() {
+          const climax = climaxRef.current;
+          if (closed || !climax.url) return;
+          let ws;
+          try {
+            ws = new WebSocket(climax.url);
+          } catch (err) {
+            reconnectTimer = setTimeout(connect, 5000);
+            return;
+          }
+          climax.ws = ws;
+          ws.addEventListener("open", function () {
+            if (climax.sceneId) sendClimaxHeartbeat();
+          });
+          ws.addEventListener("close", function () {
+            if (climax.ws === ws) climax.ws = null;
+            if (!closed) reconnectTimer = setTimeout(connect, 5000);
+          });
+          ws.addEventListener("error", function () {});
+        }
+        (async function () {
+          try {
+            const data = await graphql("{ configuration { plugins } }");
+            if (closed) return;
+            const plugins = (data.configuration && data.configuration.plugins) || {};
+            const cfg = plugins["climax-bridge"];
+            if (!cfg || cfg.s1Enabled === false) return;
+            const base = String(cfg.s3ClimaxUrl || "http://localhost:9998")
+              .trim()
+              .replace(/\/+$/, "");
+            const token = String(cfg.s4ClimaxToken || "").trim();
+            climaxRef.current.url =
+              base.replace(/^http/i, "ws") + "/ws" + (token ? "?token=" + encodeURIComponent(token) : "");
+            connect();
+          } catch (err) {
+            // Climax Bridge not configured / not reachable; ignore.
+          }
+        })();
+        return function () {
+          closed = true;
+          if (reconnectTimer) clearTimeout(reconnectTimer);
+          const climax = climaxRef.current;
+          if (climax.ws) {
+            try {
+              climax.ws.close();
+            } catch (err) {}
+            climax.ws = null;
+          }
+          if (climax.timer) {
+            clearInterval(climax.timer);
+            climax.timer = null;
+          }
+          climax.sceneId = null;
+        };
+      },
+      [sendClimaxHeartbeat]
+    );
     const videoBlobCacheRef = React.useRef(new Map());
     const videoPrefetchRef = React.useRef(new Map());
     const preloadLimitRef = React.useRef(6);
@@ -501,6 +595,40 @@
     );
 
     const media = items[itemIndex] || null;
+
+    React.useEffect(
+      function () {
+        const climax = climaxRef.current;
+        if (
+          media &&
+          media.type === "video" &&
+          !media.external &&
+          media.stashType === "scene" &&
+          media.stashId
+        ) {
+          climax.sceneId = String(media.stashId);
+          sendClimaxHeartbeat();
+          if (climax.timer) clearInterval(climax.timer);
+          climax.timer = setInterval(function () {
+            if (climax.sceneId) sendClimaxHeartbeat();
+          }, 5000);
+        } else {
+          climax.sceneId = null;
+          if (climax.timer) {
+            clearInterval(climax.timer);
+            climax.timer = null;
+          }
+        }
+        return function () {
+          climax.sceneId = null;
+          if (climax.timer) {
+            clearInterval(climax.timer);
+            climax.timer = null;
+          }
+        };
+      },
+      [media, itemIndex, galleryIndex, sendClimaxHeartbeat]
+    );
 
     const updateItem = React.useCallback(function (index, patch) {
       setItems(function (previous) {
@@ -1165,6 +1293,13 @@
                     preload: "auto",
                     onPlay: function () {
                       setNeedsPlayClick(false);
+                      sendClimaxHeartbeat("playing");
+                    },
+                    onPause: function () {
+                      sendClimaxHeartbeat("paused");
+                    },
+                    onEnded: function () {
+                      sendClimaxHeartbeat("paused");
                     },
                     onError: function () {
                       if (media.external) setVideoError("video playback failed");
