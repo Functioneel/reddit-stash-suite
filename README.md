@@ -337,11 +337,14 @@ Job:
   happens on swipe) so background work cannot stall the active clip. The More panel overlays the
   stage instead of reflowing it, third-party floating buttons are hidden while the player is open,
   a dim stretched thumb/poster backdrop fills letterbox areas (no CSS blur/transform layer; hidden
-  while a video is playing), coverless Stash scene screenshots (default SVG play icon) are
-  validated and dropped from posters/backdrops, last frame restored while loading, and short local
-  videos mount a standby element only after first frames + idle (natural-end pause is ignored and
-  the standby is not seeked at the boundary). Periodic Climax heartbeats are skipped while a video
-  plays and duplicate loop-boundary `playing` heartbeats are suppressed. Opt-in diagnostics:
+  while a video is playing), and last frame restored while loading. Local scene peek/backdrop/poster
+  images use cached first-frame JPEGs from the agent (`/api/scene-poster/<scene_id>`, exposed as
+  `/gmp-thumb/<scene_id>` via nginx); this fixes Stash covers taken at a later timestamp (visible
+  jump from thumbnail to motion) and coverless scenes whose Stash screenshot is a giant SVG play
+  icon. The fallback poster check still rejects SVG/tiny placeholder screenshots. Short local videos mount
+  a standby element only after first frames + idle (natural-end pause is ignored and the standby is
+  not seeked at the boundary). Periodic Climax heartbeats are skipped while a video plays and
+  duplicate loop-boundary `playing` heartbeats are suppressed. Opt-in diagnostics:
   `?gmp-debug=1` (or localStorage `gallery-mixed-player-debug=1`) logs frame gaps >1.6x the clip
   baseline with nearby events and shows a small stats overlay via `window.__gmpDebug`.
 
@@ -352,6 +355,7 @@ Everything except `/api/health` needs `Authorization: Bearer <AGENT_TOKEN>` when
 | Method | Path | |
 |---|---|---|
 | GET | `/api/health` | liveness, version |
+| GET | `/api/scene-poster/{scene_id}` | cached first-frame JPEG for a local scene (no token; nginx exposes it as `/gmp-thumb/<scene_id>`) |
 | GET | `/api/status` | status as above |
 | GET | `/api/dashboard?downloads=20` | `status` + recent download jobs in one request (used by the Stash plugin page) |
 | GET / PUT | `/api/config` | schedule, body `{enabled, interval_hours}` |

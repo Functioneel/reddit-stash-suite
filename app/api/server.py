@@ -9,7 +9,7 @@ import requests
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app import __version__
@@ -20,9 +20,10 @@ from app.providers.reddit.rss import CookieError, login_cookie_status, parse_coo
 from app.reddit.parser import parse_post_url, parse_source_input
 from app.runtime import media_cache as media_cache_module
 from app.runtime import post_downloads, runner, ui_settings
+from app.runtime import scene_posters as scene_posters_module
 from app.runtime.sync_state import read_status, write_status
 from app.settings import DATA_DIR, load_config
-from app.stash.client import StashError
+from app.stash.client import StashClient, StashError
 
 SCHEDULER_CONFIG_FILE = os.path.join(DATA_DIR, "scheduler-config.json")
 JOB_ID = "reddit-sync"
@@ -41,6 +42,16 @@ def get_media_cache():
     if _media_cache is None:
         _media_cache = media_cache_module.make_media_cache(config)
     return _media_cache
+
+
+_scene_poster_cache = None
+
+
+def get_scene_poster_cache():
+    global _scene_poster_cache
+    if _scene_poster_cache is None:
+        _scene_poster_cache = scene_posters_module.make_scene_poster_cache(config)
+    return _scene_poster_cache
 
 
 # POST /api/download with wait=true returns 202 with the running job after this long.
@@ -654,6 +665,33 @@ def _cached_file_response(request: Request, path: str):
 @app.get("/api/media-cache/status", dependencies=api)
 def media_cache_status():
     return get_media_cache().stats()
+
+
+SCENE_POSTER_QUERY = "query($id: ID!) { findScene(id: $id) { id files { path } } }"
+
+
+@app.get("/api/scene-poster/{scene_id}")
+def scene_poster(scene_id: int):
+    """Cached first-frame JPEG for a local Stash scene (used by /gmp-thumb/<id>)."""
+    cache = get_scene_poster_cache()
+    path = cache.get_path(scene_id)
+    if not path:
+        try:
+            data = StashClient.from_config(config).query(SCENE_POSTER_QUERY, {"id": str(scene_id)})
+        except Exception:
+            raise HTTPException(status_code=404, detail="Scene poster unavailable") from None
+        files = ((data or {}).get("findScene") or {}).get("files") or []
+        source_path = next((item.get("path") for item in files if item.get("path")), None)
+        if not source_path:
+            raise HTTPException(status_code=404, detail="Scene file unavailable")
+        path = cache.generate(scene_id, source_path)
+    if not path:
+        raise HTTPException(status_code=404, detail="Scene poster unavailable")
+    return FileResponse(
+        path,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 def _serve_cached_media(request: Request, url: str, cache, cached_path: str):

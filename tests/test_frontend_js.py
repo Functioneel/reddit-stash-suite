@@ -182,6 +182,11 @@ def test_gallery_mixed_player_mobile_navigation_guards_present():
     assert 'if (type.indexOf("image/") !== 0 || type.indexOf("svg") >= 0) return false;' in text
     assert "if (!item.poster || !isLocalScenePoster(item.poster)) return null;" in text
     assert 'isLocalScenePoster(stored) ? "" : stored' in text
+    # Local scene videos use the agent's cached first-frame thumbnail for peek/backdrop/poster;
+    # the empty peek fallback never prints "Scene #..." over black.
+    assert 'return "/gmp-thumb/" + encodeURIComponent(String(item.stashId));' in text
+    assert "posterFor(peek.item)" in text
+    assert 'h("div", { className: "gallery-mixed-player-peek-fallback" })' in text
     # Gecko MSE: sequence-mode re-appends, small paced segments, near-end loop extension.
     assert 'sb.mode = "sequence";' in text
     assert "sequenceMode: sequenceMode," in text

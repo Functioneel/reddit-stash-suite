@@ -878,6 +878,18 @@
     return promise;
   }
 
+  // Local scene videos get a first-frame JPEG from the agent (/gmp-thumb/<scene_id>, served via
+  // nginx from /api/scene-poster). Stash cover screenshots are often from a later timestamp (scene
+  // jumps when motion starts) and coverless scenes return a giant SVG play icon, so peek/backdrop/
+  // <video poster> use this frame instead; external placeholders keep their redgifs poster.
+  function posterFor(item) {
+    if (!item) return "";
+    if (item.type === "video" && !item.external && item.stashType === "scene" && item.stashId) {
+      return "/gmp-thumb/" + encodeURIComponent(String(item.stashId));
+    }
+    return item.poster || "";
+  }
+
   function placeholderSceneMap(gallery) {
     const map = {};
     for (const scene of (gallery && gallery.scenes) || []) {
@@ -1457,13 +1469,13 @@
       } catch (err) {}
     }, []);
 
-    // Blink phones: warm the next/previous video URL (same-origin proxy for external clips)
-    // so its first frame is buffered before the swipe lands. Never call play() here: a hidden
-    // playing decoder competes with the active video and causes micro-stutter.
+    // Warm the next/previous video URL and capture local first-frame posters for peek/backdrop.
+    // Never call play() here: a hidden playing decoder competes with the active video.
     const preloadMediaVideo = React.useCallback(
       function (item) {
-        if (!item || item.type !== "video" || !item.src || isGeckoBrowser()) return;
+        if (!item || item.type !== "video" || !item.src) return;
         if (gestureRef.current) return;
+        if (isGeckoBrowser()) return;
         if (item.external) {
           // External clips are covered by the server prefetch + hidden-slot prewarm (next) or the
           // cached static proxy Range stream (previous); a second detached video load only adds
@@ -1724,7 +1736,7 @@
         const src = media
           ? media.type === "image"
             ? media.thumb || media.src
-            : media.poster || ""
+            : posterFor(media)
           : "";
         if (!src || invalidPosterUrls.has(src)) return undefined;
         let cancelled = false;
@@ -2269,6 +2281,7 @@
         peekTokenRef.current++;
         peekRef.current = null;
         setPeek(null);
+        debugEvent("peek-clear");
       }, 240);
     }, []);
 
@@ -2277,6 +2290,7 @@
       peekRef.current = null;
       setSlideVisible(true);
       setPeek(null);
+      debugEvent("reveal-current");
     }, []);
 
     // Keep the peek/previous layer on top until the image is decoded AND painted for two frames.
@@ -2312,6 +2326,11 @@
         }
         const currentPeek = peekRef.current;
         const keepPeek = !!(media && currentPeek && currentPeek.item && currentPeek.item.key === media.key);
+        debugEvent("media-commit", {
+          key: media && media.key,
+          peek: currentPeek && currentPeek.item && currentPeek.item.key,
+          keepPeek: keepPeek,
+        });
         if (keepPeek) {
           // Keep the target's poster/thumbnail visible until the new slide has a real frame.
           setSlideVisible(false);
@@ -2382,6 +2401,7 @@
           const value = { item: local, direction: direction };
           peekRef.current = value;
           setPeek(value);
+          debugEvent("peek-set", { key: local.key || local.src });
           return Promise.resolve(local);
         }
         peekRef.current = null;
@@ -2391,6 +2411,7 @@
             const value = item ? { item: item, direction: direction } : null;
             peekRef.current = value;
             setPeek(value);
+            debugEvent("peek-set", { key: item ? item.key || item.src : null });
           }
           return item;
         });
@@ -2602,6 +2623,7 @@
         const targetY = gesture.axis === "y" ? (next ? -height : height) : 0;
         const startExit = function () {
           gestureRef.current = { busy: true };
+          debugEvent("start-exit", { next: next, peekReady: !!gesture.peekReady });
           const video = videoRef.current;
           if (video) {
             try {
@@ -2790,13 +2812,14 @@
             if (src) preloadImage(src);
           } else if (item.type === "video") {
             // Peek/poster must be ready before a swipe so the transition never flashes black.
-            if (item.poster) preloadImage(item.poster);
+            const posterSrc = posterFor(item);
+            if (posterSrc) preloadImage(posterSrc);
             if (item.external) videoCandidates.push(item);
           }
         }
         function preloadPeekImage(item) {
           if (!item) return;
-          const src = item.type === "image" ? item.thumb || item.src : item.poster;
+          const src = item.type === "image" ? item.thumb || item.src : posterFor(item);
           if (src) preloadImage(src, Math.max(imageCacheLimit, 12));
         }
         function preloadFullImage(item) {
@@ -4213,14 +4236,24 @@
                     className: "gallery-mixed-player-media",
                     draggable: false,
                   })
-                : peek.item.poster
+                : posterFor(peek.item)
                   ? h("img", {
-                      src: peek.item.poster,
+                      src: posterFor(peek.item),
                       alt: "",
                       className: "gallery-mixed-player-media",
                       draggable: false,
+                      onError: function (event) {
+                        const img = event.currentTarget;
+                        const fallback = peek.item && peek.item.poster;
+                        if (fallback && img.getAttribute("data-fallback") !== "1") {
+                          img.setAttribute("data-fallback", "1");
+                          img.src = fallback;
+                        } else {
+                          img.style.visibility = "hidden";
+                        }
+                      },
                     })
-                  : h("div", { className: "gallery-mixed-player-peek-fallback" }, peek.item.title || "")
+                  : h("div", { className: "gallery-mixed-player-peek-fallback" })
             ),
           h(
             "div",
@@ -4294,7 +4327,7 @@
                         h("video", {
                           ref: videoRef,
                           src: media.src,
-                          poster: media.poster,
+                          poster: posterFor(media),
                           className: "gallery-mixed-player-media",
                           playsInline: true,
                           autoPlay: true,
@@ -4312,7 +4345,7 @@
                               ref: localStandbyRef,
                               key: "local-standby-" + media.key,
                               src: media.src,
-                              poster: media.poster,
+                              poster: posterFor(media),
                               className: "gallery-mixed-player-media gallery-mixed-player-slot-hidden",
                               playsInline: true,
                               muted: true,
