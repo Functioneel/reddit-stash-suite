@@ -145,6 +145,34 @@
     return data.data;
   }
 
+  function graphqlXhr(query, variables) {
+    return new Promise(function (resolve, reject) {
+      try {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", "/graphql", true);
+        xhr.setRequestHeader("Content-Type", "application/json");
+        xhr.onload = function () {
+          try {
+            const data = JSON.parse(xhr.responseText || "{}");
+            if (data.errors && data.errors.length) {
+              reject(new Error(data.errors.map((e) => e.message).join("; ")));
+              return;
+            }
+            resolve(data.data || {});
+          } catch (err) {
+            reject(new Error("HTTP " + xhr.status + ": " + String(xhr.responseText || "").slice(0, 200)));
+          }
+        };
+        xhr.onerror = function () {
+          reject(new Error("Network error"));
+        };
+        xhr.send(JSON.stringify({ query: query, variables: variables || {} }));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
   function errorMessage(err) {
     return err && err.message ? err.message : String(err);
   }
@@ -773,14 +801,16 @@
 
     const incrementItemO = React.useCallback(async function (item) {
       if (!item || !item.stashId) throw new Error("Media is not downloaded yet");
+      // Use XMLHttpRequest for O mutations so Climax Bridge's fetch interceptor does not also send
+      // an o_event (we send it ourselves over our own Climax WebSocket exactly once).
       if (item.stashType === "image") {
         let value;
         try {
-          const data = await graphql("mutation($id: ID!) { imageIncrementO(id: $id) }", { id: item.stashId });
+          const data = await graphqlXhr("mutation($id: ID!) { imageIncrementO(id: $id) }", { id: item.stashId });
           value = Number(data.imageIncrementO);
         } catch (primaryErr) {
           const next = (item.o_counter || 0) + 1;
-          await graphql("mutation($input: ImageUpdateInput!) { imageUpdate(input: $input) { id } }", {
+          await graphqlXhr("mutation($input: ImageUpdateInput!) { imageUpdate(input: $input) { id } }", {
             input: { id: item.stashId, o_counter: next },
           });
           value = next;
@@ -788,7 +818,7 @@
         return Number.isFinite(value) ? value : (item.o_counter || 0) + 1;
       }
       const next = (item.o_counter || 0) + 1;
-      const data = await graphql(
+      const data = await graphqlXhr(
         "mutation($id: ID!, $times: [Timestamp!]) { sceneAddO(id: $id, times: $times) { count } }",
         { id: item.stashId, times: [new Date().toISOString()] }
       );
@@ -855,6 +885,19 @@
       [currentGallery, items, queuePostDownload, waitForDownload]
     );
 
+    const sendClimaxOEvent = React.useCallback(
+      function (sceneId, occurredAt) {
+        if (!sceneId) return false;
+        return sendClimax({
+          type: "o_event",
+          source: "stash",
+          scene_id: String(sceneId),
+          occurred_at: occurredAt || Date.now(),
+        });
+      },
+      [sendClimax]
+    );
+
     const incrementO = React.useCallback(
       async function () {
         if (!media || actionBusy || downloadBusy) return;
@@ -863,7 +906,10 @@
           setActionError(null);
           try {
             const value = await incrementItemO(media);
+            if (media.stashType === "scene") sendClimaxOEvent(media.stashId, Date.now());
             updateItem(itemIndex, { o_counter: value });
+            if (media.stashType === "scene") await sleep(700);
+            await stopClimaxSession();
           } catch (err) {
             setActionError(errorMessage(err));
           }
@@ -881,6 +927,7 @@
           const target = refreshed.items[targetIndex];
           if (!target || !target.stashId) throw new Error("Downloaded media not found in gallery");
           const value = await incrementItemO(target);
+          if (target.stashType === "scene") sendClimaxOEvent(target.stashId, Date.now());
           const updatedItems = refreshed.items.map(function (item, index) {
             return index === targetIndex ? Object.assign({}, item, { o_counter: value }) : item;
           });
@@ -888,6 +935,8 @@
           setItems(updatedItems);
           setItemIndex(targetIndex);
           setDownloadMessage("Downloaded and O +1");
+          if (target.stashType === "scene") await sleep(700);
+          await stopClimaxSession();
         } catch (err) {
           setActionError(errorMessage(err));
           setDownloadMessage(null);
@@ -903,6 +952,8 @@
         downloadPlaceholderAndRefresh,
         incrementItemO,
         updateItem,
+        sendClimaxOEvent,
+        stopClimaxSession,
       ]
     );
 
