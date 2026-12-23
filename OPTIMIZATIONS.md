@@ -76,21 +76,29 @@ logs `play-no-video` in debug mode so this class of bug is visible immediately.
 | | Chrome / Blink phone | Gecko / Iceraven phone |
 |---|---|---|
 | External video | Native `<video>` through cached `/gmp-proxy` Range | Fully buffered bytes + **MSE continuous timeline** |
-| Local video | Native `<video>` | Native `<video>` with MSE-style standby for short loops |
+| Local short/eligible video | Native `<video>` | Fully buffered bytes + **MSE continuous timeline** (H.264, ≤32 MB, Gecko/phone) |
+| Local native fallback | Native `<video>` | Native `<video>` (heavy/large/unsupported clips; no standby swap) |
 | Prewarm | Paused hidden-slot video, adopted on swipe | Fetch bytes only; parse on swipe |
 
 - On Gecko, native streaming through the proxy and Blob URLs were both A/B tested and stuttered
-  badly; buffered MSE was much smoother. MSE parse itself measured only ~20 ms on swipe.
+  badly; buffered MSE was much smoother. MSE parse itself measured only ~20–50 ms on swipe.
 - **Never parse the next clip during current playback** — it caused 77–227 ms main-thread gaps.
   Fetch its bytes during playback; parse/append when it is adopted.
 - MSE uses `SourceBuffer.mode = "sequence"` so parsed segments are re-appended without per-loop
-  binary timestamp patching. Segments are small (~30 samples) and follow-up loop appends are
-  paced, because one huge segment made one `appendBuffer` block long enough to freeze frames.
+  binary timestamp patching. On phones the segment sample count is derived from the video track's
+  fps so every clip gets ~0.85 s segments (20/30/50/60 fps alike), and follow-up appends are paced
+  at 35 ms instead of a 6 ms burst.
+- **MP4Box requires the same `nbSamples` for every track** in a file. Setting per-track counts
+  fails with `nbSamples (...) does not match existing tracks`, the audio track is skipped and MSE
+  never plays. Compute one shared count from the video track (fallback audio) before
+  `setSegmentOptions`.
+- On phones playback starts once each track has init + 2 appended segments; the rest of the first
+  loop and later loops are appended paced at 35 ms. Waiting for the whole first loop before
+  starting made every swipe wait for a full clip's appends.
 - Loops are extended only near the end of the already-buffered timeline, not at startup. The loop
   monitor starts from the real `playing` event.
-- Local short clips use a preloaded standby element only after the first frames + idle, without a
-  boundary seek. Natural-end `pause` is ignored, and the boundary does not send a duplicate
-  `playing` heartbeat. Known limit: local native loop boundaries on Gecko still hold ~100 ms.
+- Local clips no longer use the native `<video>` + standby swap on Gecko/Android (see section 7).
+  For native fallback clips the known ~100 ms Gecko loop-boundary limit still applies.
 
 **Other Gecko traps:** hide the full-screen backdrop while a video is actually playing, but keep it
 visible while a transition peek is still on screen (otherwise a slow first paint looks black).
@@ -118,14 +126,100 @@ black on Android Gecko (`mean = 0`). The fix is server-side:
   3 workers). Cold generation takes ~0.6 s, long enough to expose a black transition on a fresh
   gallery; warming removes that first-swipe penalty.
 
-## 7. Debug rules learned
+## 7. IceRaven (Gecko/Android): one decoder budget, local MSE, no background decoding
+
+The biggest remaining stutter source on Iceraven was not codec/fps: it was **multiple hardware
+decoder sessions competing**, plus the old local loop mechanism.
+
+- Every live `<video>` element on Gecko/Android can start its own hardware `MediaCodec` session,
+  even detached/muted `preload="auto"` preloaders and a hidden standby element warmed with
+  `currentTime = 0.02`. Logcat showed 3–5 `c2.qti.avc.decoder` instances after a swipe; idle
+  preloaders ran at `inputFps=15-17, renderFps=2, discardFps=9-15` while the active clip dropped
+  from its source fps (e.g. 50 → 30, 20 → 14) with `discardFps>0`.
+- With one active decoder, the hardware renders at exact source rate with `discardFps=0`:
+  measured 20/30/50/60 fps clips all `renderFps = source fps, discardFps = 0`.
+- **Detached local video preloaders are now skipped on constrained Gecko.** Only bytes are
+  prefetched for MSE-eligible clips; posters/thumbnails still use the image cache.
+- **Local H.264 clips on constrained Gecko use the same continuous MSE timeline as external clips**
+  when `size <= 32 MB` and not heavy-decode. One `<video>`, one decoder, no standby element, no
+  loop seek/swap. Same-origin `fetch(media.src)` fills the existing byte cache (2 entries / 40 MB
+  on phone, next/prev prefetched after the first frame + idle); fallback to native playback on
+  fetch/MSE failure.
+- **`heavyDecode` threshold gotcha:** do NOT classify `height > 1920` as heavy. Normal portrait
+  1080p clips are `1080x1938` / `1080x1974`; treating them as heavy disabled the loop fix for
+  scene 2698 (4.27 s) and it discarded 10–12 frames at every native loop. Heavy = non-H.264,
+  `max(width, height) > 2048`, pixels > 1.5 × 1920×1080, or fps > 60.
+- Why the local standby path was abandoned:
+  - On Gecko `video-play` can fire before `loadedmetadata`, so `localLoopCandidateRef` was null in
+    `handleVideoPlay` and `scheduleLocalStandby()` never mounted the standby; playback fell back to
+    native loop (~100 ms boundary gap).
+  - Calling `scheduleLocalStandby()` from `handleLocalMetadata` fixed mounting, but mounting at
+    startup (or 350 ms after metadata) created a second decoder + `play()` re-call and produced
+    70–370 ms startup gaps / 3–10 dropped frames. Even mounted late, every swap dropped 7–15 frames
+    on the outgoing decoder at the loop boundary.
+  - Moving playback to a single continuous MSE timeline removes the swap and the second decoder
+    entirely. Long/oversized/heavy clips keep native `<video>` without a standby swap.
+- **Background tabs must pause.** Firefox keeps hidden player tabs decoding; with two player tabs
+  both decoders sat at `renderFps=15-22 discardFps=9-14`. `visibilitychange` / `pagehide` now:
+  pause the active + standby video, clear MSE monitor timers (`monitorStarted=false`), dispose
+  preloaders; resume on return if it was playing. A page loaded while hidden sets
+  `deferredPlayRef` and waits for visibility instead of starting a decoder.
+- **Real problematic scenes checked (all redgifs H.264 High, constant fps):**
+  - 2832 — 1212x1080 @ 30 fps, 20.83 s (MSE, `render=30 discard=0` across loops, `gap=0 max=0`)
+  - 2766 — 1080x1888 @ 50 fps, 6.36 s, yuvj420p (MSE, `render=50 discard=0`, `gap=0 max=0`)
+  - 2628 — 1080x1920 @ 30 fps, 15.0 s (MSE, `render=30 discard=0`)
+  - 2698 — 1080x1938 @ 30 fps, 4.27 s (MSE after fixing heavy threshold, `render=30 discard=0`
+    continuously across 4+ loops; previously native-looped and discarded at every 4.27 s boundary)
+- Library is mostly H.264 (1327 scenes; 8 HEVC, 1 AV1; 59 4K, 183 >=50 fps). All current gallery
+  clips are H.264 High level 5.0 hardware-decoded; future HEVC/AV1/4K clips may software-decode
+  and are the case where server transcode would help.
+- **50 fps on a 120 Hz display** has inherent 2.4-refreshes-per-frame cadence (16.7/16.7/25 ms),
+  independent of dropped frames; 30/60 fps divide 120 evenly. `renderFps`/`discardFps` stats still
+  show exact source fps for 50 fps; don't chase that as a decoder bug.
+- **Normal URL vs explicit `&gallery=...&item=0`:** A/B measurements showed the same MSE path,
+  parse time (~39 ms), hardware fps and `discardFps=0`. Perceived differences are usually prefetch
+  warmth (my tests waited 5–6 s in a fresh single tab), leftover background tabs, or an old player
+  tab still running JS loaded before the update (reload it). `?gallery-mixed-player=1` restores
+  localStorage progress; saveProgress rewrites the URL with `gallery`/`item` after load.
+
+## 8. Debug rules learned
 
 - Reproduce on the real phone, both Chrome and Iceraven — they behave very differently.
 - Use `?gmp-debug=1` (or `localStorage['gallery-mixed-player-debug']=1`) for the on-screen stats
   overlay and `window.__gmpDebug`: frame gaps, dropped frames, MSE append timings, parse times,
-  prewarm/poster events, loop boundaries.
+  prewarm/poster events, loop boundaries. Overlay now also shows `rs` (readyState), `pr` (paused),
+  `ct` (currentTime).
+- **Ground truth is the hardware decoder, not rVFC.** On Iceraven:
+  `adb logcat -d -v time | grep OplusFeedbackInfo.*decoder`
+  gives `c2.qti.avc.decoder WxH inputFps= outputFps= renderFps= discardFps=` per second. One active
+  decoder should show `renderFps = source fps, discardFps = 0`; multiple active decoders or
+  `discardFps > 0` means contention or loop drops.
+- **rVFC lies on Gecko Android:** it fires at ~24 Hz even for 50/60 fps clips (baseline ~42 ms) and
+  beats against 20 fps clips, producing fake 70–100 ms "frame gaps" while the decoder renders every
+  frame (`drop=0`, `discardFps=0`). Debug threshold is widened on Gecko (`max(100, base*2.4)`);
+  trust `getVideoPlaybackQuality().droppedVideoFrames`.
+- A 250–370 ms `lg=...@0.033` gap sometimes appears on the **first MSE frame** in debug mode; it
+  matches a dropped count of 0–1 and `discardFps=0`, and debug `console.log` per MSE append makes
+  it heavier. Don't chase it as playback stutter.
+- Test harness with adb (Windows `C:\adb\adb.exe` or on PATH):
+  - Close all tabs or old player tabs pollute the decoder log. `am force-stop` restores old tabs on
+    next launch; use the tabs UI to close extras. Launched `gallery=` URLs should show tab count 1.
+  - Prefer intents for navigation:
+    `adb shell am start -a android.intent.action.VIEW -d 'https://stash.functioneel.my.id/?gallery-mixed-player=1&gmp-debug=1&gallery=<galleryId>&item=0' io.github.forkmaintainers.iceraven`
+  - Do **not** type URLs with `adb shell input text` unless the address bar is focused and verified:
+    it drops characters, and unfocused key events hit player shortcuts (`o` = download+O+1,
+    `r` = Favorite, `f` = fullscreen, `Enter` = open source). One accidental `o` on a placeholder
+    post triggered download + immediate retention cleanup (old post downloaded then deleted).
+  - Swipe next: `adb shell input swipe 540 1800 540 700 180`.
+  - Keep screen awake: `adb shell svc power stayon true` (reset to false afterwards).
+  - Check hidden-tab pause: Home (`input keyevent 3`), wait 3 s, decoder should go idle; resume app
+    and decoder returns.
+  - Test **rapid swipes through >2 consecutive videos** (e.g. galleries 1436→1435→1434→1433→1432→1431
+    at 1.8 s dwell) and the four known scenes above. After the fixes: one decoder per clip,
+    `discardFps=0`, source fps, transitions start quickly from cached bytes.
 - `scrcpy` + `ffmpeg` (`blackdetect`, native frame timestamps) catches transition gaps that unit
   tests cannot; always test multiple swipes, quick swipes, and loops.
-- Rules that kept winning: **never play hidden videos; do background work only after the first
-  frame + idle; keep the main thread quiet during playback; reveal only after a painted frame;
-  prefer static files over Python streaming; keep prep and playback paths separate.**
+- Rules that kept winning: **never play hidden videos; keep one decoder active on Gecko/Android;
+  do background work only after the first frame + idle; keep the main thread quiet during playback;
+  reveal only after a painted frame; prefer static files over Python streaming; keep prep and
+  playback paths separate.**

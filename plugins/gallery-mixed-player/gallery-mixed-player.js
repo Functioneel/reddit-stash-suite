@@ -198,9 +198,14 @@
     const KEEP_BEHIND_LOOPS = constrainedGecko ? 12 : 6;
     const PRUNE_BATCH_LOOPS = constrainedGecko ? 8 : 1;
     const AHEAD_LOOPS = constrainedGecko ? 4 : 3;
-    // Small MSE segments (~1s on phones): a single 1000-sample segment made one appendBuffer
+    // Small MSE segments (~0.85s on phones): a single 1000-sample segment made one appendBuffer
     // copy/parse a multi-MB block on the main thread, causing a 70-300ms frame gap mid-playback.
+    // On phones the sample count is derived from each track's own sample rate in onReady so 20/30/50/60 fps
+    // clips all use similarly sized segments instead of 30 samples (0.5-1.5s depending on fps).
     const SEGMENT_SAMPLES = constrainedGecko ? 30 : 120;
+    // Yield between follow-up loop segments so MSE append work never lands as one burst; a 6ms
+    // burst of ~30-60 appends dropped a frame at every loop extension on IceRaven.
+    const APPEND_PACE_MS = constrainedGecko ? 35 : 6;
     let tracksExpected = 0;
     let tracksDone = 0;
     let clipDuration = 0;
@@ -306,6 +311,10 @@
           if (item.remove) {
             info.removedUntil = item.remove[1];
             info.pendingRemoveUntil = null;
+          } else if (item.init) {
+            info.initDone = true;
+          } else {
+            info.appendedSegments = (info.appendedSegments || 0) + 1;
           }
           if (item.last) {
             info.appendedLoop = Math.max(info.appendedLoop || 0, item.loop + 1);
@@ -317,7 +326,7 @@
               pump(id);
               maybeStart();
               trySetDuration();
-            }, 6);
+            }, APPEND_PACE_MS);
           } else {
             pump(id);
             maybeStart();
@@ -352,7 +361,9 @@
             last: index === info.base.length - 1,
             init: false,
             mode: loopIndex > 0 && info.sequenceMode ? "sequence-reuse" : "plain",
-            paced: constrainedGecko && loopIndex > 0,
+            // On phones start playback after the first few segments and pace the rest of the
+            // initial loop (and all later loops) so swipes reveal quickly without append bursts.
+            paced: constrainedGecko && (loopIndex > 0 || index >= 2),
           });
         });
         pump(info.track.id);
@@ -408,7 +419,12 @@
       if (started || session.cancelled) return;
       const list = Object.values(tracks);
       if (!list.length) return;
-      if (!list.every((t) => (t.appendedLoop || 0) >= WARM_LOOPS)) return;
+      const ready = constrainedGecko
+        ? list.every(function (t) {
+            return t.initDone && (t.appendedSegments || 0) >= 2;
+          })
+        : list.every((t) => (t.appendedLoop || 0) >= WARM_LOOPS);
+      if (!ready) return;
       started = true;
       session.ready = true;
       trySetDuration();
@@ -429,6 +445,29 @@
     mp4.onReady = function (info) {
       if (session.cancelled) return;
       clipDuration = info.duration / info.timescale;
+      // MP4Box requires every track to share the same nbSamples value. Derive one shared count
+      // from the video track's frame rate so segments stay ~0.85s for 20/30/50/60 fps clips.
+      let sharedSegmentSamples = SEGMENT_SAMPLES;
+      if (constrainedGecko) {
+        const primaryTrack =
+          (info.tracks || []).find(function (t) {
+            return t && t.type === "video";
+          }) ||
+          (info.tracks || []).find(function (t) {
+            return t && t.type === "audio";
+          }) ||
+          null;
+        if (primaryTrack) {
+          const primaryScale = Number(primaryTrack.timescale || info.timescale || 1) || 1;
+          const primaryDuration = Number(primaryTrack.duration || info.duration || 0) / primaryScale;
+          const primarySamples = Number(primaryTrack.nb_samples) || 0;
+          const samplesPerSecond =
+            primaryDuration > 0 && primarySamples > 0 ? primarySamples / primaryDuration : 0;
+          if (samplesPerSecond > 0) {
+            sharedSegmentSamples = Math.max(12, Math.min(120, Math.round(samplesPerSecond * 0.85)));
+          }
+        }
+      }
       for (const track of info.tracks) {
         if (track.type !== "video" && track.type !== "audio") continue;
         const mime =
@@ -454,9 +493,11 @@
             removedUntil: 0,
             pendingRemoveUntil: 0,
             appendedLoop: 0,
+            appendedSegments: 0,
+            initDone: false,
             sequenceMode: sequenceMode,
           };
-          mp4.setSegmentOptions(track.id, sb, { nbSamples: SEGMENT_SAMPLES });
+          mp4.setSegmentOptions(track.id, sb, { nbSamples: sharedSegmentSamples });
           tracksExpected++;
         } catch (err) {}
       }
@@ -569,6 +610,42 @@
     }
   }
 
+  // Gecko/Android (IceRaven) starts a separate hardware MediaCodec session for every live
+  // <video> element, even muted/detached preloaders. Extra sessions make the active decoder drop
+  // frames, so decoder-heavy work is limited to one active clip there.
+  function isGeckoConstrained() {
+    return isGeckoBrowser() && isConstrainedViewport();
+  }
+
+  // HEVC/AV1/4K/high-fps local clips may decode in software on Android Gecko. Do not bring up a
+  // second decoder (standby/preloader) for them; serve them through the host's safe path instead.
+  function isHeavyDecodeFile(file) {
+    if (!file) return false;
+    const codec = String(file.video_codec || "").toLowerCase();
+    const width = Number(file.width) || 0;
+    const height = Number(file.height) || 0;
+    const fps = Number(file.frame_rate) || 0;
+    const pixels = width * height;
+    // 1080x1938/1974 portrait clips are still 1080p-class; only real >1080p/4K content is heavy.
+    return (
+      (!!codec && codec !== "h264" && codec !== "avc1") ||
+      Math.max(width, height) > 2048 ||
+      pixels > 1920 * 1080 * 1.5 ||
+      fps > 60
+    );
+  }
+
+  // Short local H.264 clips are played through the same continuous MSE timeline as external
+  // clips on Gecko/Android. One decoder, no second standby element, and no native loop seek gap.
+  const LOCAL_MSE_MAX_BYTES = 32 * 1024 * 1024;
+  function isLocalMseEligible(item) {
+    if (!item || item.type !== "video" || item.external || !item.src) return false;
+    if (!isGeckoConstrained() || item.heavyDecode) return false;
+    const size = Number(item.size) || 0;
+    if (size > LOCAL_MSE_MAX_BYTES) return false;
+    return true;
+  }
+
   async function runPluginOperation(pluginId, args) {
     const data = await graphql(
       "mutation($pluginId: ID!, $args: Map) { runPluginOperation(plugin_id: $pluginId, args: $args) }",
@@ -670,7 +747,16 @@
           title
           urls
           o_counter
-          files { id }
+          files {
+            id
+            size
+            ... on VideoFile {
+              video_codec
+              width
+              height
+              frame_rate
+            }
+          }
           tags { id name }
           paths { stream screenshot preview }
         }
@@ -971,19 +1057,34 @@
       .filter((scene) => (scene.files || []).length > 0)
       .slice()
       .sort((a, b) => Number(a.id) - Number(b.id))
-      .map((scene) => ({
-        type: "video",
-        key: "scene-" + scene.id,
-        id: String(scene.id),
-        stashId: String(scene.id),
-        stashType: "scene",
-        title: scene.title || "Scene #" + scene.id,
-        src: scene.paths && scene.paths.stream,
-        poster: scene.paths && scene.paths.screenshot,
-        o_counter: Number(scene.o_counter || 0),
-        tags: (scene.tags || []).map((tag) => ({ id: String(tag.id), name: tag.name || "" })),
-      }))
-      .filter((item) => item.src);
+      .map((scene) => {
+        const videoFile = (scene.files || []).find(function (file) {
+          return file && file.video_codec;
+        }) || (scene.files || [])[0] || null;
+        return {
+          type: "video",
+          key: "scene-" + scene.id,
+          id: String(scene.id),
+          stashId: String(scene.id),
+          stashType: "scene",
+          title: scene.title || "Scene #" + scene.id,
+          src: scene.paths && scene.paths.stream,
+          poster: scene.paths && scene.paths.screenshot,
+          o_counter: Number(scene.o_counter || 0),
+          tags: (scene.tags || []).map((tag) => ({ id: String(tag.id), name: tag.name || "" })),
+          videoCodec: (videoFile && videoFile.video_codec) || null,
+          width: (videoFile && videoFile.width) || null,
+          height: (videoFile && videoFile.height) || null,
+          frameRate: (videoFile && videoFile.frame_rate) || null,
+          size: Number(videoFile && videoFile.size) || 0,
+          heavyDecode: isHeavyDecodeFile(videoFile),
+        };
+      })
+      .filter((item) => item.src)
+      .map(function (item) {
+        item.useMse = isLocalMseEligible(item);
+        return item;
+      });
 
     await Promise.all(
       scenes.map(function (item) {
@@ -1027,6 +1128,7 @@
     const [localStandbyFor, setLocalStandbyFor] = React.useState(null);
     const localStandbyRef = React.useRef(null);
     const localLoopCandidateRef = React.useRef(null);
+    const localLoopDurationRef = React.useRef(0);
     const localStandbyTimerRef = React.useRef(null);
     const [backdropSrc, setBackdropSrc] = React.useState(function () {
       try {
@@ -1062,6 +1164,7 @@
     const peekTokenRef = React.useRef(0);
     const peekClearTimerRef = React.useRef(null);
     const peekRef = React.useRef(null);
+    const deferredPlayRef = React.useRef(false);
     peekRef.current = peek;
     const climaxRef = React.useRef({
       configured: false,
@@ -1196,7 +1299,7 @@
     const preloadLimitRef = React.useRef(2);
     preloadLimitRef.current = isConstrainedViewport() ? 1 : 2;
     const VIDEO_FETCH_CONCURRENCY = 3;
-    const videoBufferBytesLimit = isConstrainedViewport() ? 12 * 1024 * 1024 : 32 * 1024 * 1024;
+    const videoBufferBytesLimit = isConstrainedViewport() ? 40 * 1024 * 1024 : 64 * 1024 * 1024;
 
     const clearVideoBlobCache = React.useCallback(function () {
       for (const url of videoBlobCacheRef.current.values()) {
@@ -1213,7 +1316,7 @@
       const cache = videoBufferCacheRef.current;
       cache.delete(src);
       cache.set(src, buffer);
-      const limit = isConstrainedViewport() ? 1 : 2;
+      const limit = 2;
       let totalBytes = 0;
       for (const cached of cache.values()) totalBytes += cached.byteLength || 0;
       while (cache.size > limit || totalBytes > videoBufferBytesLimit) {
@@ -1291,24 +1394,33 @@
 
     const prefetchExternalVideo = React.useCallback(
       function (item) {
-        if (!item || item.type !== "video" || !item.external || !item.src) return;
+        if (!item || item.type !== "video" || !item.src) return;
+        const isLocalMse = !item.external && !!item.useMse;
+        if (!item.external && !isLocalMse) return;
         const src = item.src;
         if (videoPrefetchJobsRef.current.has(src)) return;
         if (videoBufferCacheRef.current.has(src)) return;
-        requestServerPrefetch(src);
+        if (item.external) requestServerPrefetch(src);
+        const maxBytes = isLocalMse ? LOCAL_MSE_MAX_BYTES : 20 * 1024 * 1024;
         const job = { controller: null };
         const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
         job.controller = controller;
-        const fetchSrc = isConstrainedViewport() ? proxyMediaUrl(src) + "&wait=1" : src;
-        const promise = fetch(fetchSrc, controller ? { signal: controller.signal } : undefined)
+        const fetchSrc = item.external
+          ? isConstrainedViewport()
+            ? proxyMediaUrl(src) + "&wait=1"
+            : src
+          : src;
+        const fetchOptions = controller ? { signal: controller.signal } : {};
+        if (isLocalMse) fetchOptions.credentials = "same-origin";
+        const promise = fetch(fetchSrc, fetchOptions)
           .then(function (response) {
             if (!response.ok) throw new Error("HTTP " + response.status);
             const length = Number(response.headers && response.headers.get && response.headers.get("content-length"));
-            if (Number.isFinite(length) && length > 20 * 1024 * 1024) return null;
+            if (Number.isFinite(length) && length > maxBytes) return null;
             return response.arrayBuffer();
           })
           .then(function (buffer) {
-            if (buffer && buffer.byteLength > 0 && buffer.byteLength <= 20 * 1024 * 1024) {
+            if (buffer && buffer.byteLength > 0 && buffer.byteLength <= maxBytes) {
               cacheVideoBuffer(src, buffer);
             }
           })
@@ -1492,6 +1604,14 @@
           requestServerPrefetch(item.src);
           return;
         }
+        // Gecko/Android instantiates a hardware decoder for detached <video preload="auto">
+        // elements and the first-frame nudge keeps it rendering; logcat showed 3-5 decoder
+        // sessions at once after a swipe, starving the active clip. Skip video-element preloads
+        // there; for MSE-eligible clips prefetch only the bytes (no decoder).
+        if (isGeckoConstrained()) {
+          if (item.useMse) prefetchExternalVideo(item);
+          return;
+        }
         const src = item.src;
         const preloaders = videoPreloadersRef.current;
         if (preloaders.has(src)) return;
@@ -1526,7 +1646,7 @@
         video.addEventListener("canplay", markReady, { once: true });
         video.src = src;
       },
-      [disposeVideoPreloader]
+      [disposeVideoPreloader, prefetchExternalVideo]
     );
 
     React.useEffect(
@@ -1537,6 +1657,75 @@
         };
       },
       []
+    );
+
+    // Hidden tabs must not keep decoders alive. Firefox keeps background <video> elements
+    // playing/decoding; two open player tabs made both hardware decoders drop 9-15 frames/s.
+    React.useEffect(
+      function () {
+        let wasPlaying = false;
+        const pausePlayback = function () {
+          const video = videoRef.current;
+          wasPlaying = !!(video && !video.paused && !video.ended);
+          if (video && !video.paused) {
+            try {
+              video.pause();
+            } catch (err) {}
+          }
+          const standby = localStandbyRef.current;
+          if (standby && !standby.paused) {
+            try {
+              standby.pause();
+            } catch (err) {}
+          }
+          const session = videoSessionRef.current;
+          if (session) {
+            if (session.monitorTimer) {
+              clearInterval(session.monitorTimer);
+              session.monitorTimer = null;
+            }
+            if (session.monitorFirstTimer) {
+              clearTimeout(session.monitorFirstTimer);
+              session.monitorFirstTimer = null;
+            }
+            session.monitorStarted = false;
+          }
+          for (const key of Array.from(videoPreloadersRef.current.keys())) {
+            disposeVideoPreloader(key);
+          }
+        };
+        const onVisibility = function () {
+          if (document.hidden) {
+            pausePlayback();
+            return;
+          }
+          const video = videoRef.current;
+          if (!video) return;
+          if (deferredPlayRef.current) {
+            // The page was opened/loaded in a background tab; now that it is visible, start it.
+            deferredPlayRef.current = false;
+            wasPlaying = false;
+            const promise = video.play();
+            if (promise && promise.catch) promise.catch(function () {});
+            return;
+          }
+          if (!wasPlaying) return;
+          wasPlaying = false;
+          const promise = video.play();
+          if (promise && promise.catch) promise.catch(function () {});
+        };
+        const onPageHide = function () {
+          pausePlayback();
+          wasPlaying = false;
+        };
+        document.addEventListener("visibilitychange", onVisibility);
+        window.addEventListener("pagehide", onPageHide);
+        return function () {
+          document.removeEventListener("visibilitychange", onVisibility);
+          window.removeEventListener("pagehide", onPageHide);
+        };
+      },
+      [disposeVideoPreloader]
     );
 
     React.useEffect(
@@ -1699,6 +1888,7 @@
     React.useEffect(
       function () {
         localLoopCandidateRef.current = null;
+        localLoopDurationRef.current = 0;
         if (localStandbyTimerRef.current) {
           clearTimeout(localStandbyTimerRef.current);
           localStandbyTimerRef.current = null;
@@ -1785,11 +1975,11 @@
     // Never reuse the previous video's URL for even one render.
     const videoSrc =
       media && media.type === "video"
-        ? !media.external
-          ? media.src
-          : externalVideoSrc.key === media.src && externalVideoSrc.url
+        ? media.useMse || media.external
+          ? externalVideoSrc.key === media.src && externalVideoSrc.url
             ? externalVideoSrc.url
             : null
+          : media.src
         : null;
 
     React.useEffect(
@@ -2826,7 +3016,7 @@
             // Peek/poster must be ready before a swipe so the transition never flashes black.
             const posterSrc = posterFor(item);
             if (posterSrc) preloadImage(posterSrc);
-            if (item.external) videoCandidates.push(item);
+            if (item.external || item.useMse) videoCandidates.push(item);
           }
         }
         function preloadPeekImage(item) {
@@ -3028,7 +3218,8 @@
           if (isConstrainedViewport()) clearVideoBlobCache();
           return function () {};
         }
-        if (!media.external) {
+        const useLocalMse = !media.external && !!media.useMse;
+        if (!media.external && !useLocalMse) {
           activeBlobSrcRef.current = null;
           if (isConstrainedViewport()) clearVideoBlobCache();
           return function () {};
@@ -3076,6 +3267,46 @@
           }
         }
 
+        function startNativeFallback() {
+          if (!session || cancelled || session.cancelled || session.proxy) return;
+          debugEvent("native-fallback", { key: mediaSrc });
+          session.fallbackUsed = true;
+          session.proxy = true;
+          session.seamless = false;
+          if (session.monitorTimer) {
+            clearInterval(session.monitorTimer);
+            session.monitorTimer = null;
+          }
+          if (session.monitorFirstTimer) {
+            clearTimeout(session.monitorFirstTimer);
+            session.monitorFirstTimer = null;
+          }
+          session.monitorStarted = false;
+          if (session.mp4) {
+            try {
+              session.mp4.stop();
+            } catch (err) {}
+            session.mp4 = null;
+          }
+          const oldObjectUrl = session.objectUrl;
+          session.objectUrl = null;
+          session.url = mediaSrc;
+          if (session.video) {
+            try {
+              session.video.muted = false;
+              session.video.src = mediaSrc;
+            } catch (err) {}
+          }
+          setVideoError(null);
+          setVideoLoading(false);
+          setExternalVideoSrc({ key: mediaSrc, url: mediaSrc });
+          if (oldObjectUrl) {
+            try {
+              URL.revokeObjectURL(oldObjectUrl);
+            } catch (err) {}
+          }
+        }
+
         function startFetchMse() {
           if (!session || cancelled || session.cancelled || session.fetchStarted) return;
           session.fetchStarted = true;
@@ -3088,6 +3319,20 @@
           const cachedBuffer = videoBufferCacheRef.current.get(mediaSrc);
           if (cachedBuffer) videoBufferCacheRef.current.delete(mediaSrc);
           const prefetchJob = videoPrefetchJobsRef.current.get(mediaSrc);
+          const maxFetchBytes = useLocalMse ? LOCAL_MSE_MAX_BYTES : 64 * 1024 * 1024;
+          const fetchBuffer = function () {
+            const options = controller ? { signal: controller.signal } : {};
+            if (useLocalMse) options.credentials = "same-origin";
+            const url = useLocalMse ? mediaSrc : mediaFetchUrl(mediaSrc);
+            return fetch(url, options).then(function (response) {
+              if (!response.ok) throw new Error("HTTP " + response.status);
+              const length = Number(response.headers && response.headers.get && response.headers.get("content-length"));
+              if (Number.isFinite(length) && length > maxFetchBytes) {
+                throw new Error("Clip too large for in-memory MSE playback");
+              }
+              return response.arrayBuffer();
+            });
+          };
           let bufferPromise;
           if (cachedBuffer) {
             bufferPromise = Promise.resolve(cachedBuffer);
@@ -3098,24 +3343,10 @@
                 videoBufferCacheRef.current.delete(mediaSrc);
                 return ready;
               }
-              return fetch(mediaFetchUrl(mediaSrc), controller ? { signal: controller.signal } : undefined).then(
-                function (response) {
-                  if (!response.ok) throw new Error("HTTP " + response.status);
-                  return response.arrayBuffer();
-                }
-              );
+              return fetchBuffer();
             });
           } else {
-            bufferPromise = fetch(mediaFetchUrl(mediaSrc), controller ? { signal: controller.signal } : undefined).then(
-              function (response) {
-                if (!response.ok) throw new Error("HTTP " + response.status);
-                const length = Number(response.headers && response.headers.get && response.headers.get("content-length"));
-                if (Number.isFinite(length) && length > 64 * 1024 * 1024) {
-                  throw new Error("Clip too large for in-memory MSE playback");
-                }
-                return response.arrayBuffer();
-              }
-            );
+            bufferPromise = fetchBuffer();
           }
           function playBufferAsBlob(buffer) {
             if (cancelled || session.cancelled || !session.video) return;
@@ -3152,7 +3383,8 @@
                       },
                       function (message) {
                         if (session.cancelled) return;
-                        startProxyFallback();
+                        if (useLocalMse) startNativeFallback();
+                        else startProxyFallback();
                         if (session.proxy) return;
                         setVideoError(message);
                         setVideoLoading(false);
@@ -3184,7 +3416,8 @@
                 message: errorMessage(err),
               });
               if (err && err.name === "AbortError") return;
-              startProxyFallback();
+              if (useLocalMse) startNativeFallback();
+              else startProxyFallback();
               if (session.proxy) return;
               setVideoError(errorMessage(err));
               setVideoLoading(false);
@@ -3193,7 +3426,30 @@
 
         const useNativeProxy = isConstrainedViewport() && !isGeckoBrowser();
         const candidate = prewarmRef.current;
-        if (
+        if (useLocalMse) {
+          disposePrewarmEntry(prewarmRef.current);
+          const videoEl = videoRef.current;
+          if (!videoEl) return function () {};
+          const stale = videoSessionRef.current;
+          if (stale) disposeVideoSession(stale);
+          session = {
+            key: mediaSrc,
+            slot: null,
+            video: videoEl,
+            url: null,
+            objectUrl: null,
+            cancelled: false,
+            fallbackUsed: false,
+            fetchStarted: false,
+            proxy: false,
+            seamless: false,
+          };
+          ownedSession = session;
+          videoSessionRef.current = session;
+          session.fallback = startNativeFallback;
+          debugEvent("session-new", { key: mediaSrc, slot: "local-mse" });
+          startFetchMse();
+        } else if (
           candidate &&
           candidate.src === mediaSrc &&
           candidate.session &&
@@ -3517,7 +3773,8 @@
           if (!video && videoSrc) debugEvent("play-no-video", { key: media && media.key });
           return;
         }
-        debugEvent("play-call", { key: media.key, external: !!media.external });
+        const alreadyPlaying = !video.paused && !video.ended && video.currentTime > 0;
+        if (!alreadyPlaying) debugEvent("play-call", { key: media.key, external: !!media.external });
         const seamless = !!(
           media.external &&
           videoSessionRef.current &&
@@ -3537,6 +3794,17 @@
         video.setAttribute("webkit-playsinline", "");
         video.muted = false;
         video.volume = 1;
+        // Mounting the local standby changes localStandbyFor, which re-runs this effect to update
+        // the loop attribute. Never call play() again on an already-playing video: on Gecko that
+        // produced an extra play-call and startup frame gaps.
+        if (alreadyPlaying) return;
+        if (document.hidden) {
+          // Background tabs (e.g. opened from a link or restored by Firefox) must not start a
+          // decoder until they are actually shown.
+          deferredPlayRef.current = true;
+          return;
+        }
+        deferredPlayRef.current = false;
         // Do not call load() here: it restarts the already-started fetch/decode and stutters playback.
         const promise = video.play();
         if (promise && promise.catch) {
@@ -3605,7 +3873,13 @@
               baselineMs = sortedSamples[Math.floor(sortedSamples.length / 2)] || 0;
               stats.baselineMs = baselineMs;
             }
-            const threshold = Math.max(34, Math.round(baselineMs * 1.6));
+            // Gecko Android fires requestVideoFrameCallback at ~24 Hz even for 50/60 fps clips
+            // (and beats against 20 fps clips), which produced false 70-100 ms "frame gaps" while
+            // the hardware decoder rendered every frame (drop=0). Use a wider threshold there;
+            // droppedVideoFrames remains the ground truth in the overlay.
+            const threshold = isGeckoBrowser()
+              ? Math.max(100, Math.round(baselineMs * 2.4))
+              : Math.max(34, Math.round(baselineMs * 1.6));
             if (lastPresent && (baselineMs > 0 || gap <= 1000) && gap > threshold) {
               stats.gapsOver34 += 1;
               stats.maxGapMs = Math.max(stats.maxGapMs, gap);
@@ -3735,7 +4009,13 @@
               " hist=" +
               history +
               " parse=" +
-              (window.__gmpDebug.parseTimes || []).slice(-4).join(",");
+              (window.__gmpDebug.parseTimes || []).slice(-4).join(",") +
+              " rs=" +
+              video.readyState +
+              " pr=" +
+              (video.paused ? 1 : 0) +
+              " ct=" +
+              Math.round((Number(video.currentTime) || 0) * 100) / 100;
             el.textContent = text;
             stats.sequenceMode = seq || null;
           } catch (err) {}
@@ -3856,10 +4136,16 @@
     function scheduleLocalStandby() {
       const key = localLoopCandidateRef.current;
       if (!key || !media || media.key !== key || localStandbyFor === key) return;
+      if (media.heavyDecode || media.useMse) return;
       if (localStandbyTimerRef.current) return;
       const arm = function () {
         localStandbyTimerRef.current = null;
-        if (localLoopCandidateRef.current !== key) return;
+        if (localLoopCandidateRef.current !== key || !media || media.key !== key) return;
+        const active = videoRef.current;
+        if (document.hidden || (active && (active.paused || active.ended))) {
+          localStandbyTimerRef.current = window.setTimeout(arm, 250);
+          return;
+        }
         if (gestureRef.current) {
           localStandbyTimerRef.current = window.setTimeout(arm, 180);
           return;
@@ -3867,9 +4153,15 @@
         debugEvent("local-standby-mount", { key: key });
         setLocalStandbyFor(key);
       };
-      // Mount/fetch/decode the standby only after the active clip has painted its first frames,
-      // so two decoders do not compete during startup.
-      localStandbyTimerRef.current = window.setTimeout(arm, 350);
+      // Mount the standby only late in the clip, after first frames + idle. Mounting it at
+      // startup starts a second decoder during the first second and caused 300 ms+ frame gaps
+      // on Gecko/Android. Gecko needs a little more lead because the standby warms from metadata.
+      const fallbackDuration = Number((videoRef.current && videoRef.current.duration) || 0);
+      const duration = Number(localLoopDurationRef.current) || fallbackDuration;
+      const current = Number((videoRef.current && videoRef.current.currentTime) || 0);
+      const leadMs = isGeckoConstrained() ? 1400 : 500;
+      const delay = duration > 0 ? Math.max(350, duration * 1000 - leadMs - current * 1000) : 350;
+      localStandbyTimerRef.current = window.setTimeout(arm, delay);
     }
 
     function handleVideoPlay(event) {
@@ -3879,7 +4171,10 @@
       if (media && media.type === "video" && !media.external && !localLoopCandidateRef.current) {
         const active = videoRef.current;
         const duration = Number(active && active.duration);
-        if (duration > 0 && duration <= 30) localLoopCandidateRef.current = media.key;
+        if (duration > 0 && duration <= 30 && !media.heavyDecode && !media.useMse) {
+          localLoopCandidateRef.current = media.key;
+          localLoopDurationRef.current = duration;
+        }
       }
       setNeedsPlayClick(false);
       setVideoPlaying(true);
@@ -3911,10 +4206,15 @@
       const video = event && event.currentTarget;
       if (!video || !media || media.external) return;
       const duration = Number(video.duration);
-      // Remember short local clips; the standby element is mounted only after first playback
-      // frames + idle (see scheduleLocalStandby), not while startup decode is happening.
-      localLoopCandidateRef.current = duration > 0 && duration <= 30 ? media.key : null;
-      debugEvent("local-metadata", { key: media.key, duration: duration });
+      // Remember short local clips; the standby element is mounted only late in the clip
+      // (see scheduleLocalStandby), not while startup decode is happening.
+      const eligible = duration > 0 && duration <= 30 && !media.heavyDecode && !media.useMse;
+      localLoopCandidateRef.current = eligible ? media.key : null;
+      localLoopDurationRef.current = eligible ? duration : 0;
+      debugEvent("local-metadata", { key: media.key, duration: duration, heavy: !!media.heavyDecode });
+      // Gecko can fire "playing" before loadedmetadata, so the candidate may only become known
+      // here; schedule the standby now instead of waiting for another "playing" event.
+      scheduleLocalStandby();
     }
 
     function handleVideoEnded(event) {
@@ -3945,6 +4245,11 @@
             sendClimaxHeartbeat("playing");
             return;
           } catch (err) {}
+        } else {
+          debugEvent("local-loop-swap-skipped", {
+            key: media && media.key,
+            readyState: standby ? standby.readyState : -1,
+          });
         }
       }
       // Some mobile browsers ignore the loop attribute; force an immediate replay.
@@ -4353,15 +4658,15 @@
                         null,
                         h("video", {
                           ref: videoRef,
-                          src: media.src,
+                          src: media.useMse ? undefined : media.src,
                           poster: posterFor(media),
                           className: "gallery-mixed-player-media",
                           playsInline: true,
-                          autoPlay: true,
+                          autoPlay: !media.useMse,
                           loop: false,
                           controls: false,
-                          preload: "auto",
-                          onLoadedMetadata: handleLocalMetadata,
+                          preload: media.useMse ? "metadata" : "auto",
+                          onLoadedMetadata: media.useMse ? undefined : handleLocalMetadata,
                           onPlay: handleVideoPlay,
                           onPause: handleVideoPause,
                           onEnded: handleVideoEnded,
@@ -4383,8 +4688,12 @@
                               onLoadedMetadata: function (event) {
                                 // Nudge Gecko to decode/buffer the first frame while hidden so the
                                 // swap can call play() without a seek delay at the loop boundary.
+                                // On Gecko/Android that nudge starts a second hardware decoder which
+                                // discards frames from the active clip, so skip it there.
                                 try {
-                                  if (event.currentTarget.readyState < 2) event.currentTarget.currentTime = 0.02;
+                                  if (!isGeckoConstrained() && event.currentTarget.readyState < 2) {
+                                    event.currentTarget.currentTime = 0.02;
+                                  }
                                 } catch (err) {}
                               },
                               onPlay: handleVideoPlay,
