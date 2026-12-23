@@ -1,6 +1,6 @@
 name: Gallery Mixed Player
 description: Fullscreen slideshow/player that goes through all galleries, including linked video scenes.
-version: 1.8.2
+version: 1.9.0
 url: https://github.com/
 
 ui:

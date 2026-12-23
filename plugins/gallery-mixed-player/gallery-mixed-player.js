@@ -117,6 +117,7 @@
           title
           urls
           o_counter
+          files { id }
           tags { id name }
           paths { stream screenshot preview }
         }
@@ -221,8 +222,21 @@
     return null;
   }
 
+  function placeholderSceneMap(gallery) {
+    const map = {};
+    for (const scene of (gallery && gallery.scenes) || []) {
+      const hasFile = (scene.files || []).length > 0 || !!(scene.paths && scene.paths.stream);
+      if (hasFile) continue;
+      for (const url of scene.urls || []) {
+        if (url) map[url] = String(scene.id);
+      }
+    }
+    return map;
+  }
+
   function placeholderItems(gallery) {
     const urls = (gallery && gallery.urls) || [];
+    const sceneMap = placeholderSceneMap(gallery);
     const items = [];
     urls.forEach(function (url, index) {
       const type = placeholderType(url);
@@ -235,6 +249,7 @@
         src: url,
         poster: null,
         external: true,
+        placeholderSceneId: sceneMap[url] || null,
       });
     });
     return items;
@@ -682,18 +697,23 @@
     React.useEffect(
       function () {
         const climax = climaxRef.current;
-        if (
-          media &&
-          media.type === "video" &&
-          !media.external &&
-          media.stashType === "scene" &&
-          media.stashId
-        ) {
-          climax.sceneId = String(media.stashId);
-          sendClimaxHeartbeat();
+        let sceneId = null;
+        if (media) {
+          if (media.type === "video" && !media.external && media.stashType === "scene" && media.stashId) {
+            sceneId = String(media.stashId);
+          } else if ((media.type === "video" || media.type === "embed") && media.placeholderSceneId) {
+            // Fileless placeholder scene so Climax can track external redgifs clips before download.
+            sceneId = String(media.placeholderSceneId);
+          }
+        }
+        if (sceneId) {
+          climax.sceneId = sceneId;
+          sendClimaxHeartbeat(media && media.type === "embed" ? "playing" : undefined);
           if (climax.timer) clearInterval(climax.timer);
           climax.timer = setInterval(function () {
-            if (climax.sceneId) sendClimaxHeartbeat();
+            if (climax.sceneId) {
+              sendClimaxHeartbeat(media && media.type === "embed" ? "playing" : undefined);
+            }
           }, 5000);
         } else {
           climax.sceneId = null;

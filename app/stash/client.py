@@ -172,7 +172,7 @@ class StashClient:
                 gallery_filter: { url: { value: "reddit.com", modifier: INCLUDES } }
                 filter: { per_page: -1 }
               ) {
-                galleries { id title urls photographer tags { id name } scenes { id } performers { id } }
+                galleries { id title urls photographer tags { id name } scenes { id title urls files { id } } performers { id } }
               }
             }
             """
@@ -191,7 +191,7 @@ class StashClient:
                 gallery_filter: { url: { value: $url, modifier: INCLUDES } }
                 filter: { per_page: -1 }
               ) {
-                galleries { id title urls photographer tags { id name } scenes { id } performers { id } }
+                galleries { id title urls photographer tags { id name } scenes { id title urls files { id } } performers { id } }
               }
             }
             """,
@@ -241,6 +241,20 @@ class StashClient:
         return self.query(
             "mutation($input: GalleryAddInput!) { addGalleryImages(input: $input) }",
             {"input": {"gallery_id": str(gallery_id), "image_ids": [str(image_id) for image_id in image_ids]}},
+        )
+
+    def create_fileless_scene(self, title, urls):
+        """Create a fileless scene (used as an external-media placeholder) and return its ID."""
+        data = self.query(
+            "mutation($input: SceneCreateInput!) { sceneCreate(input: $input) { id } }",
+            {"input": {"title": title, "urls": [url for url in urls if url]}},
+        )
+        return str(data["sceneCreate"]["id"])
+
+    def set_gallery_scene_ids(self, gallery_id, scene_ids):
+        self.query(
+            "mutation($input: GalleryUpdateInput!) { galleryUpdate(input: $input) { id } }",
+            {"input": {"id": str(gallery_id), "scene_ids": sorted({str(scene_id) for scene_id in scene_ids})}},
         )
 
     def get_gallery_scene_ids(self, gallery_id):

@@ -1,6 +1,7 @@
 from collections import defaultdict
 
 from app.commands.download_post import post_photographer
+from app.commands.placeholders import placeholder_scene_ids, update_gallery_scenes_after_download
 from app.database.database import SessionLocal
 from app.database.models import DownloadedFile, RedditSource
 from app.stash.client import StashClient
@@ -85,16 +86,21 @@ def run(config):
                     gallery_images[gallery_id].update(missing)
                 images_added += len(missing)
 
-            if scene_ids and gallery_id and not dry_run:
+            placeholders = placeholder_scene_ids(gallery)
+            if gallery_id and not dry_run and (scene_ids or placeholders):
                 try:
                     existing_scenes = {str(s["id"]) for s in (gallery or {}).get("scenes") or []}
                     if set(scene_ids) - existing_scenes:
-                        stash.add_gallery_scenes(gallery_id, scene_ids)
                         scenes_added += 1
-                        if gallery is not None:
-                            gallery["scenes"] = [{"id": sid} for sid in sorted(existing_scenes | set(scene_ids))]
+                    update_gallery_scenes_after_download(stash, gallery, gallery_id, scene_ids)
+                    if gallery is not None:
+                        real_existing = existing_scenes - placeholders
+                        gallery["scenes"] = [
+                            {"id": sid, "files": [{"id": "kept"}], "urls": []}
+                            for sid in sorted(real_existing | set(scene_ids))
+                        ]
                 except Exception as error:
-                    print(f"Failed to attach {len(scene_ids)} scene(s) to gallery {gallery_id}: {error}")
+                    print(f"Failed to update scenes of gallery {gallery_id}: {error}")
 
             performer_id = performers.get((post.source or "").strip().lower())
             linked_ids = {str(p["id"]) for p in (gallery or {}).get("performers") or []}

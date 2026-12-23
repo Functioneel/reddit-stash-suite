@@ -21,6 +21,7 @@ from app.commands.download import (
     short_error,
 )
 from app.commands.import_reddit import import_files, media_kind
+from app.commands.placeholders import update_gallery_scenes_after_download
 from app.database.database import SessionLocal
 from app.database.models import DownloadedFile, RedditPost, RedditSource
 from app.providers.reddit.rss import login_cookie_status
@@ -370,9 +371,8 @@ def sync_gallery(stash, db, post, files, performer_id):
 
     if image_ids:
         stash.add_gallery_images(gallery_id, image_ids)
-    if scene_ids:
-        # Stash keeps videos as scenes; attach them to the post gallery instead of leaving them standalone.
-        stash.add_gallery_scenes(gallery_id, scene_ids)
+    # Link real video scenes and remove/destroy external placeholder fileless scenes.
+    update_gallery_scenes_after_download(stash, gallery, gallery_id, scene_ids)
 
     linked = {str(p["id"]) for p in (gallery or {}).get("performers") or []}
     if performer_id and performer_id not in linked:
