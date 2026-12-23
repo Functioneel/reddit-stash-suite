@@ -189,6 +189,17 @@
       trySetDuration();
     }
 
+    function startMonitor() {
+      if (session.monitorStarted || session.cancelled) return;
+      session.monitorStarted = true;
+      // Queue the next loop just after playback paints, not on the same frame as the start click.
+      window.setTimeout(function () {
+        if (!session.cancelled) monitor();
+      }, 60);
+      session.monitorTimer = setInterval(monitor, 400);
+    }
+    session.startMonitor = startMonitor;
+
     function maybeStart() {
       if (started || session.cancelled) return;
       const list = Object.values(tracks);
@@ -198,9 +209,7 @@
       session.ready = true;
       trySetDuration();
       onReady();
-      // Queue the next loop just after playback paints, not on the same frame as the start click.
-      window.setTimeout(monitor, 60);
-      session.monitorTimer = setInterval(monitor, 400);
+      if (!session.deferMonitor) startMonitor();
     }
 
     function beginLoops() {
@@ -270,6 +279,26 @@
     } catch (err) {
       onError("MP4 open failed: " + errorMessage(err));
     }
+  }
+
+  function attachMseVideo(session, videoEl, buffer, onReady, onError) {
+    if (!videoEl || !buffer) throw new Error("MSE video unavailable");
+    const mediaSource = new window.MediaSource();
+    const url = URL.createObjectURL(mediaSource);
+    session.mediaSource = mediaSource;
+    session.url = url;
+    session.objectUrl = url;
+    session.video = videoEl;
+    session.seamless = true;
+    mediaSource.addEventListener(
+      "sourceopen",
+      function () {
+        if (session.cancelled) return;
+        startMsePlayback(session, buffer, onReady, onError);
+      },
+      { once: true }
+    );
+    videoEl.src = url;
   }
 
   function sleep(ms) {
@@ -672,6 +701,8 @@
     const [menuOpen, setMenuOpen] = React.useState(false);
     const [peek, setPeek] = React.useState(null);
     const [slideVisible, setSlideVisible] = React.useState(true);
+    const [activeSlot, setActiveSlot] = React.useState(0);
+    const [preloadTarget, setPreloadTarget] = React.useState(null);
     const [preloadCount, setPreloadCount] = React.useState(function () {
       try {
         const stored = Number(window.localStorage.getItem(PRELOAD_KEY));
@@ -686,6 +717,11 @@
     const slideRef = React.useRef(null);
     const gestureRef = React.useRef(null);
     const videoSessionRef = React.useRef(null);
+    const slotElsRef = React.useRef([null, null]);
+    const slotSessionsRef = React.useRef([null, null]);
+    const prewarmRef = React.useRef(null);
+    const activeSlotRef = React.useRef(0);
+    const activeSrcRef = React.useRef(null);
     const videoBufferCacheRef = React.useRef(new Map());
     const videoPrefetchJobsRef = React.useRef(new Map());
     const peekTokenRef = React.useRef(0);
@@ -864,39 +900,85 @@
       }
     }, []);
 
+    const switchActiveSlot = React.useCallback(function (slot) {
+      activeSlotRef.current = slot;
+      setActiveSlot(slot);
+      const element = slotElsRef.current[slot];
+      if (element) videoRef.current = element;
+    }, []);
+
+    const disposeVideoSession = React.useCallback(function (session) {
+      if (!session) return;
+      session.cancelled = true;
+      if (session.monitorTimer) {
+        clearInterval(session.monitorTimer);
+        session.monitorTimer = null;
+      }
+      if (session.mp4) {
+        try {
+          session.mp4.stop();
+        } catch (err) {}
+        session.mp4 = null;
+      }
+      if (session.objectUrl) {
+        try {
+          URL.revokeObjectURL(session.objectUrl);
+        } catch (err) {}
+        session.objectUrl = null;
+        session.url = null;
+      }
+      if (session.video) {
+        try {
+          session.video.pause();
+        } catch (err) {}
+        try {
+          session.video.removeAttribute("src");
+          session.video.muted = true;
+          session.video.load();
+        } catch (err) {}
+      }
+      if (typeof session.slot === "number" && slotSessionsRef.current[session.slot] === session) {
+        slotSessionsRef.current[session.slot] = null;
+      }
+    }, []);
+
+    const disposePrewarmEntry = React.useCallback(
+      function (entry) {
+        if (!entry) return;
+        entry.disposed = true;
+        entry.cancelled = true;
+        if (entry.controller) {
+          try {
+            entry.controller.abort();
+          } catch (err) {}
+          entry.controller = null;
+        }
+        if (prewarmRef.current === entry) prewarmRef.current = null;
+        if (entry.session) disposeVideoSession(entry.session);
+      },
+      [disposeVideoSession]
+    );
+
     const prefetchExternalVideo = React.useCallback(
       function (item) {
         if (!item || item.type !== "video" || !item.external || !item.src) return;
         const src = item.src;
         if (videoPrefetchJobsRef.current.has(src)) return;
-        if (!isGeckoBrowser() && videoBufferCacheRef.current.has(src)) return;
+        if (videoBufferCacheRef.current.has(src)) return;
         const job = { controller: null };
         const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
         job.controller = controller;
-        let promise;
-        if (isGeckoBrowser()) {
-          // Warm the browser HTTP cache with the same-origin stream.
-          const proxyUrl = "/gmp-proxy?url=" + encodeURIComponent(src);
-          promise = fetch(proxyUrl, { cache: "force-cache" })
-            .then(function (response) {
-              if (!response.ok) throw new Error("HTTP " + response.status);
-              return response.arrayBuffer();
-            })
-            .then(function () {})
-            .catch(function () {});
-        } else {
-          promise = fetch(src, controller ? { signal: controller.signal } : undefined)
-            .then(function (response) {
-              if (!response.ok) throw new Error("HTTP " + response.status);
-              return response.arrayBuffer();
-            })
-            .then(function (buffer) {
-              if (buffer && buffer.byteLength > 0 && buffer.byteLength <= 20 * 1024 * 1024) {
-                cacheVideoBuffer(src, buffer);
-              }
-            })
-            .catch(function () {});
-        }
+        const promise = fetch(src, controller ? { signal: controller.signal } : undefined)
+          .then(function (response) {
+            if (!response.ok) throw new Error("HTTP " + response.status);
+            return response.arrayBuffer();
+          })
+          .then(function (buffer) {
+            if (buffer && buffer.byteLength > 0 && buffer.byteLength <= 20 * 1024 * 1024) {
+              cacheVideoBuffer(src, buffer);
+            }
+          })
+          .catch(function () {});
         job.promise = promise.finally(function () {
           const current = videoPrefetchJobsRef.current.get(src);
           if (current === job) videoPrefetchJobsRef.current.delete(src);
@@ -1188,24 +1270,15 @@
     );
 
     const media = items[itemIndex] || null;
-    // Derive the video source synchronously from this item, never reuse the previous video's URL
-    // for even one render (that caused an aborted load/play and start stutter).
-    const proxyFallbackOff = !!(
-      videoSessionRef.current && videoSessionRef.current.fallbackUsed
-    );
-    const geckoProxyEnabled = isGeckoBrowser() && !proxyFallbackOff;
+    activeSrcRef.current = media && media.type === "video" && media.external ? media.src : null;
+    // Never reuse the previous video's URL for even one render.
     const videoSrc =
       media && media.type === "video"
         ? !media.external
           ? media.src
-          : geckoProxyEnabled
-            ? "/gmp-proxy?url=" + encodeURIComponent(media.src)
-            : externalVideoSrc.key === media.src &&
-                videoSessionRef.current &&
-                videoSessionRef.current.key === media.src &&
-                videoSessionRef.current.url === externalVideoSrc.url
-              ? externalVideoSrc.url
-              : null
+          : externalVideoSrc.key === media.src && externalVideoSrc.url
+            ? externalVideoSrc.url
+            : null
         : null;
 
     React.useEffect(
@@ -1915,11 +1988,11 @@
               video.pause();
             } catch (err) {}
           }
-          setSlideStyle(targetX, targetY, true, 1);
-          window.setTimeout(function () {
-            if (next) goNext();
-            else goPrev();
-          }, 175);
+          // Reveal the prefetched target poster immediately and begin loading the next
+          // video without the old 175ms slide-out wait.
+          setSlideStyle(targetX, targetY, false, 1);
+          if (next) goNext();
+          else goPrev();
         };
         if (!gesture.peekReady && gesture.peekPromise) {
           gesture.busy = true;
@@ -2089,7 +2162,7 @@
           // On phones while a video plays, only preload lightweight thumbnails.
           preloadItem(items[i], constrained && currentIsVideo);
         }
-        const prefetchDelay = constrained ? (currentIsVideo ? (gecko ? 2000 : 800) : 200) : 150;
+        const prefetchDelay = constrained ? (currentIsVideo ? 800 : 200) : 150;
         const timer = setTimeout(async function () {
           const end = Math.min(galleries.length, galleryIndex + 1 + preloadCount);
           const targets = [];
@@ -2151,9 +2224,54 @@
 
     React.useEffect(
       function () {
+        if (!preloadCount || !media || media.type !== "video" || !media.external) {
+          setPreloadTarget(null);
+          return undefined;
+        }
+        let cancelled = false;
+        const currentSrc = media.src;
+        const timer = setTimeout(async function () {
+          let next = null;
+          try {
+            if (itemIndex + 1 < items.length) {
+              next = items[itemIndex + 1];
+            } else {
+              let index = galleryIndex + 1;
+              while (index < galleries.length) {
+                const nextMedia = await loadGalleryMediaCached(galleries[index].id, false);
+                if (cancelled) return;
+                if (nextMedia.items.length) {
+                  next = nextMedia.items[0];
+                  break;
+                }
+                index++;
+              }
+            }
+          } catch (err) {}
+          if (cancelled) return;
+          if (next && next.type === "video" && next.external && next.src && next.src !== currentSrc) {
+            setPreloadTarget(function (prev) {
+              if (prev && prev.src === next.src && prev.poster === (next.poster || null)) return prev;
+              return { src: next.src, poster: next.poster || null, title: next.title || "" };
+            });
+          } else {
+            setPreloadTarget(null);
+          }
+        }, 1000);
+        return function () {
+          cancelled = true;
+          clearTimeout(timer);
+        };
+      },
+      [media, itemIndex, galleryIndex, items, galleries, preloadCount, loadGalleryMediaCached]
+    );
+
+    React.useEffect(
+      function () {
         let cancelled = false;
         let controller = null;
         let session = null;
+        let ownedSession = null;
         setVideoLoading(false);
         setVideoError(null);
         setNeedsPlayClick(false);
@@ -2168,20 +2286,45 @@
           return function () {};
         }
         const mediaSrc = media.src;
-        session = {
-          key: mediaSrc,
-          url: null,
-          objectUrl: null,
-          cancelled: false,
-          fallbackUsed: false,
-          fetchStarted: false,
-          proxy: false,
-          seamless: false,
-        };
-        videoSessionRef.current = session;
+
+        function startProxyFallback() {
+          if (!session || cancelled || session.cancelled || session.proxy) return;
+          session.fallbackUsed = true;
+          session.proxy = true;
+          session.seamless = false;
+          if (session.monitorTimer) {
+            clearInterval(session.monitorTimer);
+            session.monitorTimer = null;
+          }
+          session.monitorStarted = false;
+          if (session.mp4) {
+            try {
+              session.mp4.stop();
+            } catch (err) {}
+            session.mp4 = null;
+          }
+          const oldObjectUrl = session.objectUrl;
+          session.objectUrl = null;
+          const proxyUrl = "/gmp-proxy?url=" + encodeURIComponent(mediaSrc);
+          session.url = proxyUrl;
+          if (session.video) {
+            try {
+              session.video.muted = false;
+              session.video.src = proxyUrl;
+            } catch (err) {}
+          }
+          setVideoError(null);
+          setVideoLoading(false);
+          setExternalVideoSrc({ key: mediaSrc, url: proxyUrl });
+          if (oldObjectUrl) {
+            try {
+              URL.revokeObjectURL(oldObjectUrl);
+            } catch (err) {}
+          }
+        }
 
         function startFetchMse() {
-          if (cancelled || session.cancelled || session.fetchStarted) return;
+          if (!session || cancelled || session.cancelled || session.fetchStarted) return;
           session.fetchStarted = true;
           session.proxy = false;
           session.seamless = false;
@@ -2223,34 +2366,26 @@
               const hasMse =
                 typeof window.MediaSource !== "undefined" &&
                 (window.MP4Box || (typeof MP4Box !== "undefined" ? MP4Box : null));
-              if (hasMse) {
+              if (hasMse && session.video) {
                 try {
-                  const mediaSource = new window.MediaSource();
-                  const url = URL.createObjectURL(mediaSource);
-                  session.mediaSource = mediaSource;
-                  session.url = url;
-                  session.objectUrl = url;
-                  mediaSource.addEventListener(
-                    "sourceopen",
+                  attachMseVideo(
+                    session,
+                    session.video,
+                    buffer,
                     function () {
-                      if (session.cancelled) return;
-                      session.video = videoRef.current;
-                      startMsePlayback(
-                        session,
-                        buffer,
-                        function () {
-                          if (!session.cancelled) setVideoLoading(false);
-                        },
-                        function (message) {
-                          if (session.cancelled) return;
-                          setVideoError(message);
-                          setVideoLoading(false);
-                        }
-                      );
+                      if (!session.cancelled) setVideoLoading(false);
                     },
-                    { once: true }
+                    function (message) {
+                      if (session.cancelled) return;
+                      startProxyFallback();
+                      if (session.proxy) return;
+                      setVideoError(message);
+                      setVideoLoading(false);
+                    }
                   );
-                  setExternalVideoSrc({ key: mediaSrc, url: url });
+                  session.seamless = true;
+                  setExternalVideoSrc({ key: mediaSrc, url: session.url });
+                  setVideoLoading(false);
                   return;
                 } catch (err) {
                   if (session.objectUrl) {
@@ -2262,61 +2397,236 @@
                   }
                 }
               }
+              if (!session.video) return;
               const blobUrl = URL.createObjectURL(new Blob([buffer], { type: "video/mp4" }));
               session.url = blobUrl;
               session.objectUrl = blobUrl;
               session.seamless = false;
+              session.video.src = blobUrl;
               setExternalVideoSrc({ key: mediaSrc, url: blobUrl });
               setVideoLoading(false);
             })
             .catch(function (err) {
               if (cancelled || session.cancelled) return;
               if (err && err.name === "AbortError") return;
+              startProxyFallback();
+              if (session.proxy) return;
               setVideoError(errorMessage(err));
               setVideoLoading(false);
             });
         }
 
-        // Firefox/Gecko (IceRaven) plays a native same-origin stream smoothly and starts
-        // instantly; Chrome uses the seamless MSE timeline below.
-        if (isGeckoBrowser()) {
-          const proxyUrl = "/gmp-proxy?url=" + encodeURIComponent(mediaSrc);
-          session.proxy = true;
-          session.url = proxyUrl;
-          session.readyEvent = true;
-          session.fallback = startFetchMse;
-          setExternalVideoSrc({ key: mediaSrc, url: proxyUrl });
+        const candidate = prewarmRef.current;
+        if (
+          candidate &&
+          candidate.src === mediaSrc &&
+          candidate.session &&
+          candidate.url &&
+          !candidate.failed &&
+          !candidate.disposed &&
+          candidate.videoEl === slotElsRef.current[candidate.slot]
+        ) {
+          const slot = candidate.slot;
+          candidate.adopted = true;
+          if (prewarmRef.current === candidate) prewarmRef.current = null;
+          session = candidate.session;
+          ownedSession = session;
+          session.slot = slot;
+          session.cancelled = false;
+          session.key = mediaSrc;
+          session.deferMonitor = false;
+          session.fallback = startProxyFallback;
+          slotSessionsRef.current[slot] = session;
+          videoSessionRef.current = session;
+          switchActiveSlot(slot);
+          setExternalVideoSrc({ key: mediaSrc, url: session.url });
           setVideoLoading(false);
+          if (session.ready && session.startMonitor) session.startMonitor();
         } else {
+          disposePrewarmEntry(prewarmRef.current);
+          const slot = 1 - activeSlotRef.current;
+          const videoEl = slotElsRef.current[slot];
+          if (!videoEl) return function () {};
+          const stale = slotSessionsRef.current[slot];
+          if (stale) disposeVideoSession(stale);
+          switchActiveSlot(slot);
+          session = {
+            key: mediaSrc,
+            slot: slot,
+            video: videoEl,
+            url: null,
+            objectUrl: null,
+            cancelled: false,
+            fallbackUsed: false,
+            fetchStarted: false,
+            proxy: false,
+            seamless: false,
+          };
+          ownedSession = session;
+          slotSessionsRef.current[slot] = session;
+          videoSessionRef.current = session;
+          session.fallback = startProxyFallback;
           startFetchMse();
         }
 
         return function () {
           cancelled = true;
-          session.cancelled = true;
           if (controller) {
             try {
               controller.abort();
             } catch (err) {}
           }
-          if (session.monitorTimer) {
-            clearInterval(session.monitorTimer);
-            session.monitorTimer = null;
+          if (ownedSession) {
+            disposeVideoSession(ownedSession);
+            if (videoSessionRef.current === ownedSession) videoSessionRef.current = null;
           }
-          if (session.mp4) {
-            try {
-              session.mp4.stop();
-            } catch (err) {}
-          }
-          if (session.objectUrl) {
-            try {
-              URL.revokeObjectURL(session.objectUrl);
-            } catch (err) {}
-          }
-          if (videoSessionRef.current === session) videoSessionRef.current = null;
         };
       },
-      [media, itemIndex, galleryIndex, clearVideoBlobCache]
+      [media, itemIndex, galleryIndex, clearVideoBlobCache, disposePrewarmEntry, disposeVideoSession, switchActiveSlot]
+    );
+
+    React.useEffect(
+      function () {
+        const target = preloadTarget;
+        if (!target || !target.src || !preloadCount) return undefined;
+        if (!media || media.type !== "video" || !media.external) return undefined;
+        if (target.src === media.src) return undefined;
+        const slot = 1 - activeSlotRef.current;
+        const videoEl = slotElsRef.current[slot];
+        if (!videoEl) return undefined;
+        const existing = prewarmRef.current;
+        if (existing && existing.src === target.src && !existing.disposed && existing.slot === slot) {
+          return undefined;
+        }
+        if (existing) disposePrewarmEntry(existing);
+        const stale = slotSessionsRef.current[slot];
+        if (stale) disposeVideoSession(stale);
+
+        const entry = {
+          src: target.src,
+          poster: target.poster || null,
+          slot: slot,
+          videoEl: videoEl,
+          session: null,
+          url: null,
+          ready: false,
+          disposed: false,
+          adopted: false,
+          failed: false,
+          controller: null,
+        };
+        prewarmRef.current = entry;
+        const session = {
+          key: target.src,
+          slot: slot,
+          video: videoEl,
+          url: null,
+          objectUrl: null,
+          cancelled: false,
+          fallbackUsed: false,
+          fetchStarted: true,
+          proxy: false,
+          seamless: true,
+          deferMonitor: true,
+        };
+        entry.session = session;
+        slotSessionsRef.current[slot] = session;
+        let controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        entry.controller = controller;
+
+        function disposeEntryOnly() {
+          if (entry.disposed) return;
+          entry.disposed = true;
+          entry.cancelled = true;
+          if (prewarmRef.current === entry) prewarmRef.current = null;
+          disposeVideoSession(session);
+        }
+
+        (async function prepare() {
+          try {
+            let buffer = null;
+            const cached = videoBufferCacheRef.current.get(target.src);
+            if (cached) {
+              videoBufferCacheRef.current.delete(target.src);
+              buffer = cached;
+            }
+            if (!buffer && !entry.disposed) {
+              prefetchExternalVideo({
+                type: "video",
+                external: true,
+                src: target.src,
+                poster: target.poster || null,
+              });
+              const job = videoPrefetchJobsRef.current.get(target.src);
+              if (job && job.promise) {
+                try {
+                  await job.promise;
+                } catch (err) {}
+              }
+              if (!entry.disposed) {
+                const ready = videoBufferCacheRef.current.get(target.src);
+                if (ready) {
+                  videoBufferCacheRef.current.delete(target.src);
+                  buffer = ready;
+                }
+              }
+            }
+            if (!buffer && !entry.disposed) {
+              const response = await fetch(
+                target.src,
+                controller ? { signal: controller.signal } : undefined
+              );
+              if (response.ok) buffer = await response.arrayBuffer();
+            }
+            if (!buffer || entry.disposed || session.cancelled) return;
+            videoEl.muted = true;
+            videoEl.playsInline = true;
+            videoEl.setAttribute("playsinline", "");
+            videoEl.loop = false;
+            attachMseVideo(
+              session,
+              videoEl,
+              buffer,
+              function () {
+                if (entry.disposed || session.cancelled) return;
+                entry.ready = true;
+                if (entry.adopted && session.startMonitor) session.startMonitor();
+              },
+              function (message) {
+                if (entry.disposed || session.cancelled) return;
+                entry.failed = true;
+                if (entry.adopted && session.fallback) {
+                  session.fallback();
+                  if (session.proxy) return;
+                }
+                if (entry.adopted) {
+                  setVideoError(message);
+                  setVideoLoading(false);
+                }
+              }
+            );
+            entry.url = session.url;
+          } catch (err) {
+            entry.failed = true;
+          }
+        })();
+
+        return function () {
+          // If this entry became the active source, the active-session effect owns it now.
+          if (entry.adopted || entry.src === activeSrcRef.current) return;
+          disposeEntryOnly();
+        };
+      },
+      [
+        preloadTarget,
+        media,
+        itemIndex,
+        galleryIndex,
+        preloadCount,
+        prefetchExternalVideo,
+        disposePrewarmEntry,
+        disposeVideoSession,
+      ]
     );
 
     // Keep the poster/peek layered on top until the new video has actually presented a frame.
@@ -2397,6 +2707,7 @@
         video.setAttribute("playsinline", "");
         video.setAttribute("webkit-playsinline", "");
         video.muted = false;
+        video.volume = 1;
         // Do not call load() here: it restarts the already-started fetch/decode and stutters playback.
         const promise = video.play();
         if (promise && promise.catch) {
@@ -2479,6 +2790,63 @@
       try {
         window.localStorage.setItem(PRELOAD_KEY, String(value));
       } catch (err) {}
+    }
+
+    function handleVideoPlay() {
+      setNeedsPlayClick(false);
+      sendClimaxHeartbeat("playing");
+    }
+
+    function handleVideoPause() {
+      sendClimaxHeartbeat("paused");
+    }
+
+    function handleVideoEnded(event) {
+      // Some mobile browsers ignore the loop attribute; force an immediate replay.
+      const video = (event && event.currentTarget) || videoRef.current;
+      if (!video) return;
+      const activeSession = videoSessionRef.current;
+      if (activeSession && activeSession.seamless) {
+        // Seamless MSE should extend before ending; if it did end, resume from
+        // the earliest still-buffered position instead of a pruned timestamp 0.
+        try {
+          const ranges = video.buffered;
+          if (ranges.length) video.currentTime = ranges.start(ranges.length - 1);
+          const p = video.play();
+          if (p && p.catch) p.catch(function () {});
+        } catch (err) {}
+        return;
+      }
+      try {
+        video.currentTime = 0;
+      } catch (err) {}
+      const promise = video.play();
+      if (promise && promise.then) {
+        promise
+          .then(function () {
+            sendClimaxHeartbeat("playing");
+          })
+          .catch(function (err) {
+            if (err && err.name === "NotAllowedError") setNeedsPlayClick(true);
+            sendClimaxHeartbeat("paused");
+          });
+      } else {
+        sendClimaxHeartbeat("playing");
+      }
+    }
+
+    function handleVideoError(event) {
+      if (!media || !media.external) return;
+      if (event && event.currentTarget && videoRef.current && event.currentTarget !== videoRef.current) {
+        return;
+      }
+      const activeSession = videoSessionRef.current;
+      if (activeSession && activeSession.fallback && !activeSession.fallbackUsed) {
+        activeSession.fallback();
+        return;
+      }
+      revealCurrent();
+      setVideoError("video playback failed");
     }
 
     const statusText = currentGallery
@@ -2742,7 +3110,7 @@
           h(
             "div",
             {
-              key: media.key,
+              key: media.type === "video" && media.external ? "external-video-slide" : media.key,
               ref: slideRef,
               className:
                 "gallery-mixed-player-slide" +
@@ -2775,73 +3143,46 @@
                       h("div", null, "Could not load placeholder video: " + videoError),
                       h(Button, { variant: "primary", onClick: goNext, className: "mt-2" }, "Next")
                     )
-                  : h("video", {
-                      ref: videoRef,
-                      src: videoSrc || undefined,
-                      poster: media.poster,
-                      className: "gallery-mixed-player-media",
-                      playsInline: true,
-                      autoPlay: true,
-                      loop: true,
-                      controls: true,
-                      preload: "auto",
-                      onPlay: function () {
-                        setNeedsPlayClick(false);
-                        sendClimaxHeartbeat("playing");
-                      },
-                      onPause: function () {
-                        sendClimaxHeartbeat("paused");
-                      },
-                      onEnded: function (event) {
-                        // Some mobile browsers ignore the loop attribute; force an immediate replay.
-                        const video = (event && event.currentTarget) || videoRef.current;
-                        if (!video) return;
-                        const activeSession = videoSessionRef.current;
-                        if (activeSession && activeSession.seamless) {
-                          // Seamless MSE should extend before ending; if it did end, resume from
-                          // the earliest still-buffered position instead of a pruned timestamp 0.
-                          try {
-                            const ranges = video.buffered;
-                            if (ranges.length) video.currentTime = ranges.start(ranges.length - 1);
-                            const p = video.play();
-                            if (p && p.catch) p.catch(function () {});
-                          } catch (err) {}
-                          return;
-                        }
-                        try {
-                          video.currentTime = 0;
-                        } catch (err) {}
-                        const promise = video.play();
-                        if (promise && promise.then) {
-                          promise
-                            .then(function () {
-                              sendClimaxHeartbeat("playing");
-                            })
-                            .catch(function (err) {
-                              if (err && err.name === "NotAllowedError") setNeedsPlayClick(true);
-                              sendClimaxHeartbeat("paused");
-                            });
-                        } else {
-                          sendClimaxHeartbeat("playing");
-                        }
-                      },
-                      onError: function () {
-                        if (!media.external) return;
-                        const activeSession = videoSessionRef.current;
-                        if (
-                          activeSession &&
-                          activeSession.proxy &&
-                          activeSession.fallback &&
-                          !activeSession.fallbackUsed
-                        ) {
-                          activeSession.fallbackUsed = true;
-                          activeSession.fallback();
-                          return;
-                        }
-                        revealCurrent();
-                        setVideoError("video playback failed");
-                      },
-                    }),
+                  : media.external
+                    ? [0, 1].map(function (index) {
+                        const isActiveSlot = index === activeSlot;
+                        return h("video", {
+                          key: "video-slot-" + index,
+                          ref: function (element) {
+                            slotElsRef.current[index] = element;
+                            if (index === activeSlot) {
+                              videoRef.current = element || null;
+                            }
+                          },
+                          poster: media.poster,
+                          className:
+                            "gallery-mixed-player-media" +
+                            (isActiveSlot ? "" : " gallery-mixed-player-slot-hidden"),
+                          playsInline: true,
+                          loop: true,
+                          controls: false,
+                          preload: "auto",
+                          onPlay: isActiveSlot ? handleVideoPlay : undefined,
+                          onPause: isActiveSlot ? handleVideoPause : undefined,
+                          onEnded: isActiveSlot ? handleVideoEnded : undefined,
+                          onError: isActiveSlot ? handleVideoError : undefined,
+                        });
+                      })
+                    : h("video", {
+                        ref: videoRef,
+                        src: media.src,
+                        poster: media.poster,
+                        className: "gallery-mixed-player-media",
+                        playsInline: true,
+                        autoPlay: true,
+                        loop: true,
+                        controls: false,
+                        preload: "auto",
+                        onPlay: handleVideoPlay,
+                        onPause: handleVideoPause,
+                        onEnded: handleVideoEnded,
+                        onError: handleVideoError,
+                      }),
             needsPlayClick &&
               h(
                 "div",
