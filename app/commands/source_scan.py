@@ -21,6 +21,9 @@ from app.runtime import ui_settings
 BROWSER_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
 DEFAULT_POST_LIMIT = 500
 LISTING_TIMEOUT = 30
+# Flush placeholder galleries to Stash every N newly discovered/changed posts so a large scan
+# starts showing placeholders immediately instead of waiting for all sources and downloads.
+PLACEHOLDER_FLUSH_POSTS = 100
 
 
 class SourceScanError(Exception):
@@ -304,20 +307,38 @@ def fetch_source_posts(
     return posts
 
 
-def scan_sources(config, manual_only=False, limit=None, source_ids=None):
+def scan_sources(config, manual_only=False, limit=None, source_ids=None, on_posts=None):
     """Fetch recent posts of sources and add unseen ones to reddit_posts.
 
-    Returns counts plus `new_urls` (newly added posts, in scan order).
+    Returns counts plus `new_urls` (newly added posts, in scan order). When `on_posts` is given,
+    it receives batches of new/changed post dicts as they are discovered (after each source, and
+    every PLACEHOLDER_FLUSH_POSTS posts) so callers can create placeholder galleries immediately.
     """
     db = SessionLocal()
-    scanned = failed = added = skipped = duplicates = 0
+    scanned = failed = added = skipped = duplicates = placeholder_galleries_created = 0
     new_urls = []
     new_posts = []
     updated_posts = []
+    pending_placeholder_posts = []
     batch_media = {}
     existing_cache = {}
     delay = float(config.get("reddit", {}).get("request_delay_seconds") or 0)
     session = requests.Session()
+
+    def flush_placeholders(force=False):
+        nonlocal placeholder_galleries_created
+        if on_posts is None or not pending_placeholder_posts:
+            return
+        if not force and len(pending_placeholder_posts) < PLACEHOLDER_FLUSH_POSTS:
+            return
+        batch = list(pending_placeholder_posts)
+        try:
+            outcome = on_posts(batch) or {}
+        except Exception as exc:
+            print(f"Placeholder galleries failed: {type(exc).__name__}: {exc}")
+            return
+        pending_placeholder_posts.clear()
+        placeholder_galleries_created += int(outcome.get("placeholder_galleries_created") or 0)
 
     try:
         query = db.query(RedditSource).filter(RedditSource.paused.isnot(True))
@@ -384,15 +405,19 @@ def scan_sources(config, manual_only=False, limit=None, source_ids=None):
                             existing.media_urls = media_urls_json
                             changed = True
                     if changed and existing.url:
-                        updated_posts.append(
-                            {
-                                "reddit_id": existing.reddit_id,
-                                "url": existing.url,
-                                "title": existing.title,
-                                "author": existing.author,
-                                "media_urls": post.get("media_urls") or [],
-                            }
-                        )
+                        changed_post = {
+                            "reddit_id": existing.reddit_id,
+                            "url": existing.url,
+                            "title": existing.title,
+                            "author": existing.author,
+                            "media_urls": post.get("media_urls") or [],
+                        }
+                        updated_posts.append(changed_post)
+                        if on_posts is not None:
+                            pending_placeholder_posts.append(changed_post)
+                            if len(pending_placeholder_posts) >= PLACEHOLDER_FLUSH_POSTS:
+                                db.commit()
+                                flush_placeholders(force=True)
                     skipped += 1
                     continue
 
@@ -418,21 +443,26 @@ def scan_sources(config, manual_only=False, limit=None, source_ids=None):
                 db.add(row)
                 existing_cache[post["reddit_id"]] = row
                 new_urls.append(post["url"])
-                new_posts.append(
-                    {
-                        "reddit_id": post["reddit_id"],
-                        "url": post["url"],
-                        "title": post.get("title"),
-                        "author": post.get("author"),
-                        "media_urls": post.get("media_urls") or [],
-                    }
-                )
+                new_post = {
+                    "reddit_id": post["reddit_id"],
+                    "url": post["url"],
+                    "title": post.get("title"),
+                    "author": post.get("author"),
+                    "media_urls": post.get("media_urls") or [],
+                }
+                new_posts.append(new_post)
+                if on_posts is not None:
+                    pending_placeholder_posts.append(new_post)
+                    if len(pending_placeholder_posts) >= PLACEHOLDER_FLUSH_POSTS:
+                        db.commit()
+                        flush_placeholders(force=True)
                 added += 1
                 new_here += 1
                 if media_key:
                     batch_media[media_key] = post["reddit_id"]
 
             db.commit()
+            flush_placeholders(force=True)
             scanned += 1
             print(f"{source.source_type}:{source.source_name}: {len(posts)} posts, {new_here} new")
 
@@ -450,7 +480,7 @@ def scan_sources(config, manual_only=False, limit=None, source_ids=None):
         f"Sources scanned: {scanned}, failed: {failed}, new posts: {added}, "
         f"known: {skipped}, duplicate media skipped: {duplicates}"
     )
-    return {
+    result = {
         "sources_scanned": scanned,
         "sources_failed": failed,
         "posts_new": added,
@@ -460,18 +490,34 @@ def scan_sources(config, manual_only=False, limit=None, source_ids=None):
         "new_posts": new_posts,
         "updated_posts": updated_posts,
     }
+    if on_posts is not None:
+        result["placeholder_galleries_created"] = placeholder_galleries_created
+    return result
 
 
 def run(config):
-    result = scan_sources(config)
+    from app.commands import placeholders
+
+    flushed_any = False
+
+    def flush_posts(posts):
+        nonlocal flushed_any
+        flushed_any = True
+        return placeholders.create_placeholder_galleries(config, posts)
+
+    try:
+        result = scan_sources(config, on_posts=flush_posts)
+    except TypeError as exc:
+        if "on_posts" not in str(exc):
+            raise
+        # Compatibility for callers/tests that replace scan_sources without on_posts support.
+        result = scan_sources(config)
     result.pop("new_urls", None)
     new_posts = result.pop("new_posts", [])
     updated_posts = result.pop("updated_posts", [])
     posts_to_update = new_posts + updated_posts
     try:
-        from app.commands import placeholders
-
-        if posts_to_update:
+        if posts_to_update and not flushed_any:
             result.update(placeholders.create_placeholder_galleries(config, posts_to_update))
     except Exception as exc:
         print(f"Placeholder galleries failed: {type(exc).__name__}: {exc}")

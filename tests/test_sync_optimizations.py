@@ -601,6 +601,36 @@ def test_scan_sources_reports_changed_existing_posts(db, monkeypatch):
     assert updated["author"] == "newauthor"
 
 
+def test_scan_sources_flushes_placeholders_progressively(db, monkeypatch):
+    db.add(RedditSource(performer_id=None, source_type="subreddit", source_name="pics"))
+    db.commit()
+    fetched = [
+        {
+            "reddit_id": f"t3_{index}",
+            "title": f"Post {index}",
+            "url": f"https://www.reddit.com/r/pics/comments/p{index}/",
+            "author": "author",
+            "subreddit": "pics",
+            "posted_at": datetime(2026, 1, 1),
+            "media_urls": [],
+            "media_key": None,
+        }
+        for index in range(5)
+    ]
+    batches = []
+
+    def on_posts(posts):
+        batches.append([post["reddit_id"] for post in posts])
+        return {"placeholder_galleries_created": len(posts)}
+
+    monkeypatch.setattr(source_scan, "PLACEHOLDER_FLUSH_POSTS", 2)
+    monkeypatch.setattr(source_scan, "fetch_source_posts", lambda *a, **k: fetched)
+    result = source_scan.scan_sources({"reddit": {}}, on_posts=on_posts)
+    assert [len(batch) for batch in batches] == [2, 2, 1]
+    assert [rid for batch in batches for rid in batch] == [f"t3_{index}" for index in range(5)]
+    assert result["placeholder_galleries_created"] == 5
+
+
 def test_source_scan_run_only_updates_new_and_changed_placeholders(monkeypatch):
     created = []
 

@@ -477,18 +477,36 @@ def remove_source(source_id: int):
 def check_sources(request: SourceCheckRequest):
     """Scan sources for recent posts and queue the new ones for download."""
     post_downloads.ensure_db(config)
-    result = source_scan.scan_sources(config, manual_only=not request.all)
+    flushed_any = False
+    placeholder_galleries_created = 0
+
+    def flush_posts(posts):
+        nonlocal flushed_any, placeholder_galleries_created
+        flushed_any = True
+        outcome = placeholders.create_placeholder_galleries(config, posts) or {}
+        placeholder_galleries_created += int(outcome.get("placeholder_galleries_created") or 0)
+        return outcome
+
+    try:
+        result = source_scan.scan_sources(config, manual_only=not request.all, on_posts=flush_posts)
+    except TypeError as exc:
+        if "on_posts" not in str(exc):
+            raise
+        # Compatibility for callers/tests that replace scan_sources without on_posts support.
+        result = source_scan.scan_sources(config, manual_only=not request.all)
     new_posts = result.get("new_posts") or []
     updated_posts = result.get("updated_posts") or []
     result.pop("new_urls", None)
     result.pop("new_posts", None)
     result.pop("updated_posts", None)
+    if flushed_any:
+        result["placeholder_galleries_created"] = placeholder_galleries_created
     try:
         result.update(retention.run(config, dry_run=False))
     except Exception as exc:
         print(f"Retention failed: {type(exc).__name__}: {exc}", flush=True)
     try:
-        if new_posts or updated_posts:
+        if (new_posts or updated_posts) and not flushed_any:
             result.update(placeholders.create_placeholder_galleries(config, new_posts + updated_posts))
     except Exception as exc:
         print(f"Placeholder galleries failed: {type(exc).__name__}: {exc}", flush=True)
