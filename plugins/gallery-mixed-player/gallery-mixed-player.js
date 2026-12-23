@@ -20,6 +20,95 @@
     return String(src || "").replace(/["\\]/g, encodeURIComponent);
   }
 
+  // Opt-in diagnostics: append ?gmp-debug=1 or set localStorage gallery-mixed-player-debug=1.
+  // Records >40ms presentation gaps with nearby events (MSE append/remove, prefetch, heartbeat,
+  // loop boundaries) plus getVideoPlaybackQuality dropped frames in window.__gmpDebug.
+  const DEBUG_ENABLED = (function () {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("gmp-debug") === "1") return true;
+      return window.localStorage.getItem("gallery-mixed-player-debug") === "1";
+    } catch (err) {
+      return false;
+    }
+  })();
+  function debugEvent(name, data) {
+    if (!DEBUG_ENABLED) return;
+    try {
+      if (!window.__gmpDebug) window.__gmpDebug = { events: [], stats: {} };
+      const entry = { t: Math.round(performance.now()), name: name };
+      if (data) entry.data = data;
+      window.__gmpDebug.events.push(entry);
+      if (window.__gmpDebug.events.length > 500) window.__gmpDebug.events.shift();
+      console.log("[GMP-DEBUG]", JSON.stringify(entry));
+    } catch (err) {}
+  }
+
+  // Defer background warming until the current video has actually presented its first frame
+  // (then an idle slot), so hidden preload/decode never competes with the swipe transition.
+  function afterPlaybackIdle(video, callback, timeoutMs) {
+    let finished = false;
+    let frameId = null;
+    let timeoutId = null;
+    let idleId = null;
+    let idleMode = null;
+    const run = function () {
+      if (finished) return;
+      finished = true;
+      if (timeoutId) clearTimeout(timeoutId);
+      if (frameId != null && video && typeof video.cancelVideoFrameCallback === "function") {
+        try {
+          video.cancelVideoFrameCallback(frameId);
+        } catch (err) {}
+      }
+      if (typeof window.requestIdleCallback === "function") {
+        try {
+          idleMode = "idle";
+          idleId = window.requestIdleCallback(
+            function () {
+              idleId = null;
+              callback();
+            },
+            { timeout: 600 }
+          );
+          return;
+        } catch (err) {}
+      }
+      idleMode = "timeout";
+      idleId = window.setTimeout(function () {
+        idleId = null;
+        callback();
+      }, 120);
+    };
+    if (video && typeof video.requestVideoFrameCallback === "function") {
+      try {
+        frameId = video.requestVideoFrameCallback(function () {
+          frameId = null;
+          run();
+        });
+      } catch (err) {}
+    }
+    if (timeoutMs > 0) timeoutId = window.setTimeout(run, timeoutMs || 900);
+    return function () {
+      finished = true;
+      if (timeoutId) clearTimeout(timeoutId);
+      if (frameId != null && video && typeof video.cancelVideoFrameCallback === "function") {
+        try {
+          video.cancelVideoFrameCallback(frameId);
+        } catch (err) {}
+      }
+      if (idleId != null) {
+        if (idleMode === "idle" && typeof window.cancelIdleCallback === "function") {
+          try {
+            window.cancelIdleCallback(idleId);
+          } catch (err) {}
+        } else {
+          clearTimeout(idleId);
+        }
+      }
+    };
+  }
+
   const serverPrefetchRequests = new Map();
   function proxyMediaUrl(src) {
     return "/gmp-proxy?url=" + encodeURIComponent(src);
@@ -39,6 +128,7 @@
       const oldest = serverPrefetchRequests.keys().next().value;
       serverPrefetchRequests.delete(oldest);
     }
+    debugEvent("server-prefetch", { src: src });
     try {
       fetch(proxyMediaUrl(src) + "&prefetch=1", {
         method: "GET",
@@ -103,8 +193,13 @@
     const mp4 = mp4boxLib.createFile();
     const tracks = {};
     const WARM_LOOPS = 1;
-    const KEEP_BEHIND_LOOPS = 6;
-    const AHEAD_LOOPS = 2;
+    const constrainedGecko = isConstrainedViewport();
+    const KEEP_BEHIND_LOOPS = constrainedGecko ? 12 : 6;
+    const PRUNE_BATCH_LOOPS = constrainedGecko ? 8 : 1;
+    const AHEAD_LOOPS = constrainedGecko ? 4 : 3;
+    // Small MSE segments (~1s on phones): a single 1000-sample segment made one appendBuffer
+    // copy/parse a multi-MB block on the main thread, causing a 70-300ms frame gap mid-playback.
+    const SEGMENT_SAMPLES = constrainedGecko ? 30 : 120;
     let tracksExpected = 0;
     let tracksDone = 0;
     let clipDuration = 0;
@@ -186,11 +281,27 @@
       if (!info || info.updating || !info.queue.length) return;
       const item = info.queue.shift();
       info.updating = true;
+      const operationStarted = DEBUG_ENABLED ? performance.now() : 0;
       info.sb.addEventListener(
         "updateend",
         function () {
           info.updating = false;
           if (session.cancelled) return;
+          if (DEBUG_ENABLED) {
+            const elapsed = Math.round((performance.now() - operationStarted) * 10) / 10;
+            if (item.remove) {
+              debugEvent("mse-remove-done", { ms: elapsed, range: item.remove.map((v) => Math.round(v * 100) / 100) });
+            } else {
+              debugEvent("mse-append-done", {
+                ms: elapsed,
+                loop: item.loop,
+                last: !!item.last,
+                sequence: !!info.sequenceMode,
+                bytes: item.buffer && item.buffer.byteLength,
+                mode: item.mode || "append",
+              });
+            }
+          }
           if (item.remove) {
             info.removedUntil = item.remove[1];
             info.pendingRemoveUntil = null;
@@ -198,9 +309,19 @@
           if (item.last) {
             info.appendedLoop = Math.max(info.appendedLoop || 0, item.loop + 1);
           }
-          pump(id);
-          maybeStart();
-          trySetDuration();
+          if (item.paced) {
+            // Yield between follow-up loop segments so MSE append bursts never block frames.
+            window.setTimeout(function () {
+              if (session.cancelled) return;
+              pump(id);
+              maybeStart();
+              trySetDuration();
+            }, 6);
+          } else {
+            pump(id);
+            maybeStart();
+            trySetDuration();
+          }
         },
         { once: true }
       );
@@ -220,14 +341,17 @@
           info.queue.push({ buffer: info.init, loop: null, last: false, init: true });
         }
         info.base.forEach(function (segBuffer, index) {
+          let outgoing = segBuffer;
+          if (loopIndex > 0 && !info.sequenceMode) {
+            outgoing = patchSegment(segBuffer, loopIndex * info.loopTicks, loopIndex * info.base.length);
+          }
           info.queue.push({
-            buffer:
-              loopIndex === 0
-                ? segBuffer
-                : patchSegment(segBuffer, loopIndex * info.loopTicks, loopIndex * info.base.length),
+            buffer: outgoing,
             loop: loopIndex,
             last: index === info.base.length - 1,
             init: false,
+            mode: loopIndex > 0 && info.sequenceMode ? "sequence-reuse" : "plain",
+            paced: constrainedGecko && loopIndex > 0,
           });
         });
         pump(info.track.id);
@@ -239,12 +363,17 @@
       if (session.cancelled || !clipDuration) return;
       const current = Number(video.currentTime) || 0;
       const currentLoop = Math.max(0, Math.floor(current / clipDuration));
+      // Extend only near the end of the already-buffered timeline: a 28-60s clip needs no
+      // follow-up loop appends during its first half, so playback stays quiet after startup.
+      const lead = Math.min(8, Math.max(1, clipDuration * 0.2));
+      const ahead = loopsQueued * clipDuration - current;
       const want = currentLoop + AHEAD_LOOPS;
-      while (loopsQueued < want) queueLoop(loopsQueued);
+      if (ahead < lead && loopsQueued < want) queueLoop(loopsQueued);
       const removeUntil = Math.max(0, (currentLoop - KEEP_BEHIND_LOOPS) * clipDuration);
+      const pruneBatch = PRUNE_BATCH_LOOPS * clipDuration;
       for (const info of Object.values(tracks)) {
         const accounted = Math.max(info.removedUntil || 0, info.pendingRemoveUntil || 0);
-        if (removeUntil > accounted + 0.5) {
+        if (removeUntil - accounted > pruneBatch - 0.05) {
           info.pendingRemoveUntil = removeUntil;
           info.queue.push({ remove: [accounted, removeUntil], loop: null, last: false });
           pump(info.track.id);
@@ -256,11 +385,21 @@
     function startMonitor() {
       if (session.monitorStarted || session.cancelled) return;
       session.monitorStarted = true;
-      // Queue the next loop just after playback paints, not on the same frame as the start click.
-      window.setTimeout(function () {
-        if (!session.cancelled) monitor();
-      }, 60);
-      session.monitorTimer = setInterval(monitor, 400);
+      if (DEBUG_ENABLED) {
+        const modes = {};
+        for (const info of Object.values(tracks)) modes[info.track.type] = !!info.sequenceMode;
+        debugEvent("mse-start", { duration: clipDuration, modes: modes, ahead: AHEAD_LOOPS });
+      }
+      // Let the first loop's initial frames paint before any follow-up append/prune work runs.
+      const firstDelay = Math.min(1200, Math.max(200, (clipDuration || 1) * 300));
+      const interval = Math.min(500, Math.max(250, (clipDuration || 1) * 200));
+      const begin = function () {
+        if (session.cancelled) return;
+        session.monitorFirstTimer = null;
+        monitor();
+        session.monitorTimer = setInterval(monitor, interval);
+      };
+      session.monitorFirstTimer = window.setTimeout(begin, firstDelay);
     }
     session.startMonitor = startMonitor;
 
@@ -273,7 +412,9 @@
       session.ready = true;
       trySetDuration();
       onReady();
-      if (!session.deferMonitor) startMonitor();
+      // Start the periodic loop monitor from the actual "playing" event (handleVideoPlay),
+      // not from buffer-ready, so follow-up appends never land in the startup frames.
+      if (!session.deferMonitor && video && !video.paused) startMonitor();
     }
 
     function beginLoops() {
@@ -294,6 +435,13 @@
         if (!window.MediaSource || !window.MediaSource.isTypeSupported(mime)) continue;
         try {
           const sb = mediaSource.addSourceBuffer(mime);
+          // "sequence" mode places repeated timestamp-shifted appends in order by itself, so the
+          // parsed segments can be re-appended untouched (no per-loop copy/parse on the main thread).
+          let sequenceMode = false;
+          try {
+            sb.mode = "sequence";
+            sequenceMode = sb.mode === "sequence";
+          } catch (modeErr) {}
           tracks[track.id] = {
             track: track,
             sb: sb,
@@ -305,8 +453,9 @@
             removedUntil: 0,
             pendingRemoveUntil: 0,
             appendedLoop: 0,
+            sequenceMode: sequenceMode,
           };
-          mp4.setSegmentOptions(track.id, sb, { nbSamples: 1000 });
+          mp4.setSegmentOptions(track.id, sb, { nbSamples: SEGMENT_SAMPLES });
           tracksExpected++;
         } catch (err) {}
       }
@@ -649,6 +798,70 @@
     return null;
   }
 
+  // Stash answers /scene/<id>/screenshot with a 733-byte image/svg+xml play icon when a scene has no
+  // generated cover. Stretched as a full-screen backdrop that looks like a giant play button, so
+  // validate local scene posters once (cached) with a tiny ranged GET and drop SVG/tiny responses.
+  const LOCAL_SCENE_POSTER_RE = /\/scene\/\d+\/screenshot(?:$|[?#])/i;
+  const posterValidationCache = new Map();
+  const invalidPosterUrls = new Set();
+  function isLocalScenePoster(src) {
+    const value = String(src || "");
+    if (!LOCAL_SCENE_POSTER_RE.test(value)) return false;
+    if (/^https?:\/\//i.test(value)) {
+      try {
+        return new URL(value, window.location.href).origin === window.location.origin;
+      } catch (err) {
+        return false;
+      }
+    }
+    return value.indexOf("//") !== 0;
+  }
+  function validatePosterUrl(src) {
+    const value = String(src || "");
+    if (!value) return Promise.resolve(false);
+    if (!isLocalScenePoster(value)) return Promise.resolve(true);
+    if (invalidPosterUrls.has(value)) return Promise.resolve(false);
+    const cached = posterValidationCache.get(value);
+    if (cached) return cached;
+    const promise = fetch(value, {
+      method: "GET",
+      headers: { Range: "bytes=0-2047" },
+      cache: "force-cache",
+      credentials: "same-origin",
+    })
+      .then(function (response) {
+        try {
+          if (response.body && response.body.cancel) response.body.cancel().catch(function () {});
+        } catch (err) {}
+        if (!response.ok) return false;
+        const type = String((response.headers && response.headers.get("content-type")) || "").toLowerCase();
+        if (type.indexOf("image/") !== 0 || type.indexOf("svg") >= 0) return false;
+        let total = NaN;
+        const contentRange = String((response.headers && response.headers.get("content-range")) || "");
+        const rangeMatch = contentRange.match(/\/(\d+)\s*$/);
+        if (rangeMatch) total = Number(rangeMatch[1]);
+        if (!Number.isFinite(total)) {
+          const lengthHeader = response.headers && response.headers.get("content-length");
+          if (lengthHeader != null) total = Number(lengthHeader);
+        }
+        if (Number.isFinite(total) && total < 2048) return false;
+        return true;
+      })
+      .catch(function () {
+        return true;
+      })
+      .then(function (ok) {
+        if (!ok) invalidPosterUrls.add(value);
+        return ok;
+      });
+    posterValidationCache.set(value, promise);
+    while (posterValidationCache.size > 256) {
+      const oldest = posterValidationCache.keys().next().value;
+      posterValidationCache.delete(oldest);
+    }
+    return promise;
+  }
+
   function placeholderSceneMap(gallery) {
     const map = {};
     for (const scene of (gallery && gallery.scenes) || []) {
@@ -734,6 +947,15 @@
       }))
       .filter((item) => item.src);
 
+    await Promise.all(
+      scenes.map(function (item) {
+        if (!item.poster || !isLocalScenePoster(item.poster)) return null;
+        return validatePosterUrl(item.poster).then(function (ok) {
+          if (!ok) item.poster = "";
+        });
+      })
+    );
+
     const localItems = images.concat(scenes);
     if (localItems.length) {
       return { gallery: gallery, items: localItems };
@@ -753,6 +975,7 @@
     const [externalVideoSrc, setExternalVideoSrc] = React.useState({ key: null, url: null });
     const [videoLoading, setVideoLoading] = React.useState(false);
     const [videoError, setVideoError] = React.useState(null);
+    const [videoPlaying, setVideoPlaying] = React.useState(false);
     const [needsPlayClick, setNeedsPlayClick] = React.useState(false);
     const [actionBusy, setActionBusy] = React.useState(false);
     const [actionError, setActionError] = React.useState(null);
@@ -765,9 +988,13 @@
     const [preloadTarget, setPreloadTarget] = React.useState(null);
     const [localStandbyFor, setLocalStandbyFor] = React.useState(null);
     const localStandbyRef = React.useRef(null);
+    const localLoopCandidateRef = React.useRef(null);
+    const localStandbyTimerRef = React.useRef(null);
     const [backdropSrc, setBackdropSrc] = React.useState(function () {
       try {
-        return window.localStorage.getItem(LAST_FRAME_KEY) || "";
+        const stored = window.localStorage.getItem(LAST_FRAME_KEY) || "";
+        // Local scene screenshots must be validated async first: coverless scenes get a giant SVG icon.
+        return isLocalScenePoster(stored) ? "" : stored;
       } catch (err) {
         return "";
       }
@@ -808,6 +1035,7 @@
       startRequested: false,
       stopRequested: false,
       lastError: null,
+      lastSentPlayingKey: null,
       tabId: "gallery_player_" + Math.random().toString(36).slice(2) + Date.now().toString(36),
     });
 
@@ -820,6 +1048,11 @@
         if (!video) state = "idle";
         else state = !video.paused && !video.ended && video.readyState >= 2 ? "playing" : "paused";
       }
+      const stateKey = String(climax.sceneId) + ":" + state;
+      // A seamless loop swap replays "playing"; suppress identical repeated playing heartbeats
+      // so the plugin/GraphQL round trip does not fire at every loop boundary.
+      if (state === "playing" && climax.lastSentPlayingKey === stateKey) return;
+      climax.lastSentPlayingKey = state === "playing" ? stateKey : null;
       const payload = {
         action: "heartbeat",
         scene_id: String(climax.sceneId),
@@ -831,10 +1064,18 @@
         climax_token: climax.token || "",
       };
       climax.heartbeatBusy = true;
+      const startedAt = DEBUG_ENABLED ? performance.now() : 0;
+      debugEvent("heartbeat-start", { state: state, currentTime: payload.current_time });
       runClimaxOperation(payload)
         .catch(function () {})
         .finally(function () {
           climax.heartbeatBusy = false;
+          if (DEBUG_ENABLED) {
+            debugEvent("heartbeat-done", {
+              state: state,
+              ms: Math.round((performance.now() - startedAt) * 10) / 10,
+            });
+          }
         });
     }, []);
 
@@ -960,6 +1201,10 @@
       if (session.monitorTimer) {
         clearInterval(session.monitorTimer);
         session.monitorTimer = null;
+      }
+      if (session.monitorFirstTimer) {
+        clearTimeout(session.monitorFirstTimer);
+        session.monitorFirstTimer = null;
       }
       if (session.mp4) {
         try {
@@ -1197,12 +1442,20 @@
     }, []);
 
     // Blink phones: warm the next/previous video URL (same-origin proxy for external clips)
-    // so its first frame is buffered before the swipe lands.
+    // so its first frame is buffered before the swipe lands. Never call play() here: a hidden
+    // playing decoder competes with the active video and causes micro-stutter.
     const preloadMediaVideo = React.useCallback(
       function (item) {
         if (!item || item.type !== "video" || !item.src || isGeckoBrowser()) return;
-        if (item.external) requestServerPrefetch(item.src);
-        const src = item.external ? proxyMediaUrl(item.src) + "&wait=1" : item.src;
+        if (gestureRef.current) return;
+        if (item.external) {
+          // External clips are covered by the server prefetch + hidden-slot prewarm (next) or the
+          // cached static proxy Range stream (previous); a second detached video load only adds
+          // decoder/network work and causes small frame gaps.
+          requestServerPrefetch(item.src);
+          return;
+        }
+        const src = item.src;
         const preloaders = videoPreloadersRef.current;
         if (preloaders.has(src)) return;
         const video = document.createElement("video");
@@ -1218,31 +1471,23 @@
           disposeVideoPreloader(oldestKey);
         }
         let ready = false;
+        let nudged = false;
+        const nudgeFirstFrame = function () {
+          if (entry.disposed || nudged) return;
+          nudged = true;
+          try {
+            if (video.readyState < 2) video.currentTime = 0.02;
+          } catch (err) {}
+        };
         const markReady = function () {
           if (entry.disposed || ready) return;
           ready = true;
-          try {
-            video.pause();
-            video.currentTime = 0;
-          } catch (err) {}
         };
+        debugEvent("preload-video", { src: src, external: !!item.external });
+        video.addEventListener("loadedmetadata", nudgeFirstFrame, { once: true });
         video.addEventListener("loadeddata", markReady, { once: true });
+        video.addEventListener("canplay", markReady, { once: true });
         video.src = src;
-        try {
-          const playPromise = video.play();
-          if (playPromise && playPromise.then) {
-            playPromise
-              .then(function () {
-                if (!entry.disposed) {
-                  try {
-                    video.pause();
-                    video.currentTime = 0;
-                  } catch (err) {}
-                }
-              })
-              .catch(function () {});
-          }
-        } catch (err) {}
       },
       [disposeVideoPreloader]
     );
@@ -1416,30 +1661,84 @@
 
     React.useEffect(
       function () {
+        localLoopCandidateRef.current = null;
+        if (localStandbyTimerRef.current) {
+          clearTimeout(localStandbyTimerRef.current);
+          localStandbyTimerRef.current = null;
+        }
+        setLocalStandbyFor(null);
+        return function () {
+          if (localStandbyTimerRef.current) {
+            clearTimeout(localStandbyTimerRef.current);
+            localStandbyTimerRef.current = null;
+          }
+        };
+      },
+      [media && media.key]
+    );
+
+    React.useEffect(
+      function () {
+        let stored = "";
+        try {
+          stored = window.localStorage.getItem(LAST_FRAME_KEY) || "";
+        } catch (err) {}
+        if (!stored) return undefined;
+        let cancelled = false;
+        validatePosterUrl(stored).then(function (ok) {
+          if (cancelled || ok) return;
+          try {
+            if (window.localStorage.getItem(LAST_FRAME_KEY) === stored) {
+              window.localStorage.removeItem(LAST_FRAME_KEY);
+            }
+          } catch (err) {}
+          setBackdropSrc(function (previous) {
+            return previous === stored ? "" : previous;
+          });
+        });
+        return function () {
+          cancelled = true;
+        };
+      },
+      []
+    );
+
+    React.useEffect(
+      function () {
         const src = media
           ? media.type === "image"
             ? media.thumb || media.src
             : media.poster || ""
           : "";
-        if (!src) return undefined;
+        if (!src || invalidPosterUrls.has(src)) return undefined;
         let cancelled = false;
-        const image = new Image();
+        let image = null;
         const apply = function () {
-          if (!cancelled) {
-            setBackdropSrc(function (previous) {
-              return previous === src ? previous : src;
-            });
-            try {
-              window.localStorage.setItem(LAST_FRAME_KEY, src);
-            } catch (err) {}
-          }
+          if (cancelled) return;
+          setBackdropSrc(function (previous) {
+            return previous === src ? previous : src;
+          });
+          try {
+            window.localStorage.setItem(LAST_FRAME_KEY, src);
+          } catch (err) {}
         };
-        image.onload = apply;
-        image.src = src;
-        if (image.complete && image.naturalWidth) apply();
+        validatePosterUrl(src).then(function (ok) {
+          if (cancelled || !ok || invalidPosterUrls.has(src)) return;
+          image = new Image();
+          image.onload = function () {
+            if (cancelled || !image.naturalWidth || image.naturalWidth < 64) return;
+            apply();
+          };
+          image.onerror = function () {};
+          image.src = src;
+          if (image.complete && image.naturalWidth >= 64) apply();
+        });
         return function () {
           cancelled = true;
-          image.onload = null;
+          if (image) {
+            image.onload = null;
+            image.onerror = null;
+          }
         };
       },
       [media]
@@ -1477,9 +1776,14 @@
           sendClimaxHeartbeat(forcedState);
           if (climax.timer) clearInterval(climax.timer);
           climax.timer = setInterval(function () {
-            if (climax.sceneId) {
-              sendClimaxHeartbeat(forcedState);
+            if (!climax.sceneId) return;
+            // Skip periodic transport while an active video is playing: the plugin call would
+            // compete with decode on phones; play/pause events still send state changes.
+            const activeVideo = videoRef.current;
+            if (activeVideo && !activeVideo.paused && !activeVideo.ended && activeVideo.readyState >= 2) {
+              return;
             }
+            sendClimaxHeartbeat(forcedState);
           }, 15000);
         } else {
           climax.sceneId = null;
@@ -2499,13 +2803,18 @@
         // farther items stay thumbnail-only to protect mobile memory/bandwidth.
         preloadFullImage(items[itemIndex + 1]);
         preloadFullImage(items[itemIndex - 1]);
-        preloadMediaVideo(items[itemIndex + 1]);
-        preloadMediaVideo(items[itemIndex - 1]);
         for (let i = itemIndex + 1; i < Math.min(items.length, itemIndex + 4); i++) {
           preloadItem(items[i], true);
         }
         const prefetchDelay = constrained ? 0 : 150;
-        const timer = setTimeout(async function () {
+        let prefetchTimer = null;
+        let cancelIdle = null;
+        const runBackgroundPrefetch = async function () {
+          if (cancelled) return;
+          if (gestureRef.current) {
+            prefetchTimer = setTimeout(runBackgroundPrefetch, 180);
+            return;
+          }
           // Phones ignore large stored preload values: prefetch only the immediate neighbours,
           // one worker, so background JSON/image work cannot starve swipe/animation frames.
           const effectivePreload = constrained ? Math.min(preloadCount, 1) : preloadCount;
@@ -2572,10 +2881,27 @@
             if (cancelled) return;
             queued++;
           }
-        }, prefetchDelay);
+        };
+        const startBackgroundWork = function () {
+          if (cancelled) return;
+          if (gestureRef.current) {
+            prefetchTimer = setTimeout(startBackgroundWork, 180);
+            return;
+          }
+          preloadMediaVideo(items[itemIndex + 1]);
+          preloadMediaVideo(items[itemIndex - 1]);
+          prefetchTimer = setTimeout(runBackgroundPrefetch, prefetchDelay);
+        };
+        // Wait until the active video has presented its first frame before warming neighbours.
+        if (currentIsVideo && videoRef.current) {
+          cancelIdle = afterPlaybackIdle(videoRef.current, startBackgroundWork, 900);
+        } else {
+          startBackgroundWork();
+        }
         return function () {
           cancelled = true;
-          clearTimeout(timer);
+          if (cancelIdle) cancelIdle();
+          if (prefetchTimer) clearTimeout(prefetchTimer);
         };
       },
       [
@@ -2644,6 +2970,7 @@
         let ownedSession = null;
         setVideoLoading(false);
         setVideoError(null);
+        setVideoPlaying(false);
         setNeedsPlayClick(false);
         if (!media || media.type !== "video") {
           activeBlobSrcRef.current = null;
@@ -2665,6 +2992,10 @@
           if (session.monitorTimer) {
             clearInterval(session.monitorTimer);
             session.monitorTimer = null;
+          }
+          if (session.monitorFirstTimer) {
+            clearTimeout(session.monitorFirstTimer);
+            session.monitorFirstTimer = null;
           }
           session.monitorStarted = false;
           if (session.mp4) {
@@ -2812,6 +3143,7 @@
         ) {
           const slot = candidate.slot;
           candidate.adopted = true;
+          debugEvent("prewarm-adopt", { src: mediaSrc, ready: !!candidate.ready });
           if (prewarmRef.current === candidate) prewarmRef.current = null;
           session = candidate.session;
           ownedSession = session;
@@ -2825,7 +3157,9 @@
           switchActiveSlot(slot);
           setExternalVideoSrc({ key: mediaSrc, url: session.url });
           setVideoLoading(false);
-          if (session.ready && session.startMonitor) session.startMonitor();
+          if (session.ready && session.startMonitor && session.video && !session.video.paused) {
+            session.startMonitor();
+          }
         } else {
           disposePrewarmEntry(prewarmRef.current);
           const slot = 1 - activeSlotRef.current;
@@ -2934,110 +3268,77 @@
           disposeVideoSession(session);
         }
 
-        (async function prepare() {
+        let prepareStarted = false;
+        let cancelStart = null;
+        let startTimer = null;
+        const startPrepare = function () {
+          if (prepareStarted || entry.disposed || session.cancelled) return;
+          if (gestureRef.current) {
+            startTimer = window.setTimeout(startPrepare, 180);
+            return;
+          }
+          prepareStarted = true;
+          debugEvent("prewarm-start", { src: target.src, mobileProxyPrewarm: mobileProxyPrewarm });
+          (async function prepare() {
           try {
             if (mobileProxyPrewarm) {
               // Blink phones: buffer the next external clip through /gmp-proxy in the hidden
-              // slot so adopting it on swipe shows the first frame immediately.
+              // slot so adopting it on swipe shows the first frame immediately. Stay paused:
+              // a hidden playing decoder competes with the active video.
               requestServerPrefetch(target.src);
               const proxyUrl = proxyMediaUrl(target.src) + "&wait=1";
               session.url = proxyUrl;
+              entry.url = proxyUrl;
               videoEl.muted = true;
               videoEl.playsInline = true;
               videoEl.setAttribute("playsinline", "");
               videoEl.preload = "auto";
+              let nudged = false;
+              const nudgeFirstFrame = function () {
+                if (entry.disposed || session.cancelled || entry.adopted || nudged) return;
+                nudged = true;
+                try {
+                  if (videoEl.readyState < 2) videoEl.currentTime = 0.02;
+                } catch (err) {}
+              };
               const markReady = function () {
                 if (entry.disposed || session.cancelled || entry.adopted) return;
-                try {
-                  videoEl.pause();
-                  videoEl.currentTime = 0;
-                } catch (err) {}
                 entry.ready = true;
                 entry.url = proxyUrl;
+                debugEvent("prewarm-ready", { src: target.src });
               };
+              videoEl.addEventListener("loadedmetadata", nudgeFirstFrame, { once: true });
               videoEl.addEventListener("loadeddata", markReady, { once: true });
+              videoEl.addEventListener("canplay", markReady, { once: true });
               videoEl.src = proxyUrl;
-              try {
-                const playPromise = videoEl.play();
-                if (playPromise && playPromise.catch) playPromise.catch(function () {});
-                if (typeof videoEl.addEventListener === "function") {
-                  videoEl.addEventListener(
-                    "playing",
-                    function () {
-                      if (!entry.disposed && !session.cancelled && !entry.adopted && entry.url !== proxyUrl) {
-                        markReady();
-                      }
-                    },
-                    { once: true }
-                  );
-                }
-              } catch (err) {}
               return;
             }
-            let buffer = null;
-            const cached = videoBufferCacheRef.current.get(target.src);
-            if (cached) {
-              videoBufferCacheRef.current.delete(target.src);
-              buffer = cached;
-            }
-            if (!buffer && !entry.disposed) {
+            // Gecko: fetch/cache the next clip bytes only. Running MP4Box parse + MSE appends
+            // here blocks the main thread while the current clip plays (measured 77-300ms frame
+            // gap); parsing now happens on the swipe path from the cached buffer.
+            requestServerPrefetch(target.src);
+            if (!videoBufferCacheRef.current.has(target.src) && !videoPrefetchJobsRef.current.has(target.src)) {
               prefetchExternalVideo({
                 type: "video",
                 external: true,
                 src: target.src,
                 poster: target.poster || null,
               });
-              const job = videoPrefetchJobsRef.current.get(target.src);
-              if (job && job.promise) {
-                try {
-                  await job.promise;
-                } catch (err) {}
-              }
-              if (!entry.disposed) {
-                const ready = videoBufferCacheRef.current.get(target.src);
-                if (ready) {
-                  videoBufferCacheRef.current.delete(target.src);
-                  buffer = ready;
-                }
-              }
             }
-            if (!buffer && !entry.disposed) {
-              const response = await fetch(
-                mediaFetchUrl(target.src),
-                controller ? { signal: controller.signal } : undefined
-              );
-              if (response.ok) buffer = await response.arrayBuffer();
+            const job = videoPrefetchJobsRef.current.get(target.src);
+            if (job && job.promise) {
+              try {
+                await job.promise;
+              } catch (err) {}
             }
-            if (!buffer || entry.disposed || session.cancelled) return;
-            await ensureMp4Box();
             if (entry.disposed || session.cancelled) return;
-            videoEl.muted = true;
-            videoEl.playsInline = true;
-            videoEl.setAttribute("playsinline", "");
-            videoEl.loop = false;
-            attachMseVideo(
-              session,
-              videoEl,
-              buffer,
-              function () {
-                if (entry.disposed || session.cancelled) return;
-                entry.ready = true;
-                if (entry.adopted && session.startMonitor) session.startMonitor();
-              },
-              function (message) {
-                if (entry.disposed || session.cancelled) return;
-                entry.failed = true;
-                if (entry.adopted && session.fallback) {
-                  session.fallback();
-                  if (session.proxy) return;
-                }
-                if (entry.adopted) {
-                  setVideoError(message);
-                  setVideoLoading(false);
-                }
-              }
-            );
-            entry.url = session.url;
+            const buffered = videoBufferCacheRef.current.get(target.src);
+            entry.ready = !!(buffered && buffered.byteLength > 0);
+            debugEvent("prewarm-buffer", {
+              src: target.src,
+              bytes: buffered ? buffered.byteLength : 0,
+            });
+            return;
           } catch (err) {
             entry.failed = true;
             if (entry.adopted && session.fallback) {
@@ -3049,9 +3350,18 @@
               setVideoLoading(false);
             }
           }
-        })();
+          })();
+        };
+        const activeVideo = videoRef.current;
+        if (activeVideo) {
+          cancelStart = afterPlaybackIdle(activeVideo, startPrepare, 900);
+        } else {
+          startPrepare();
+        }
 
         return function () {
+          if (cancelStart) cancelStart();
+          if (startTimer) window.clearTimeout(startTimer);
           // If this entry became the active source, the active-session effect owns it now.
           if (entry.adopted || entry.src === activeSrcRef.current) return;
           disposeEntryOnly();
@@ -3176,6 +3486,236 @@
 
     React.useEffect(
       function () {
+        if (!DEBUG_ENABLED) return undefined;
+        const video = videoRef.current;
+        if (!media || media.type !== "video" || !video || !videoSrc) return undefined;
+        let cancelled = false;
+        let frameId = null;
+        let lastPresent = 0;
+        let lastMediaTime = 0;
+        let baselineMs = 0;
+        const intervalSamples = [];
+        const stats = {
+          key: media.key,
+          external: !!media.external,
+          src: media.src,
+          sequenceMode: null,
+          baselineMs: 0,
+          frames: 0,
+          gapsOver34: 0,
+          maxGapMs: 0,
+          dropped: 0,
+          totalFrames: 0,
+          gapEvents: [],
+        };
+        if (!window.__gmpDebug) window.__gmpDebug = { events: [], stats: {} };
+        if (!window.__gmpDebug.stats.sessions) window.__gmpDebug.stats.sessions = [];
+        window.__gmpDebug.stats.current = stats;
+        const sampleQuality = function () {
+          try {
+            if (typeof video.getVideoPlaybackQuality === "function") {
+              const q = video.getVideoPlaybackQuality();
+              stats.dropped = q.droppedVideoFrames || 0;
+              stats.totalFrames = q.totalVideoFrames || 0;
+            }
+          } catch (err) {}
+        };
+        const onFrame = function (now, metadata) {
+          if (cancelled) return;
+          const mediaTime =
+            metadata && Number.isFinite(metadata.mediaTime)
+              ? metadata.mediaTime
+              : Number(video.currentTime) || 0;
+          if (lastPresent) {
+            const gap = Math.round(now - lastPresent);
+            // Compare against the clip's own median frame interval (25fps clips are ~40ms).
+            if (gap > 4 && gap < 160) {
+              intervalSamples.push(gap);
+              if (intervalSamples.length > 24) intervalSamples.shift();
+              const sortedSamples = intervalSamples.slice().sort(function (a, b) {
+                return a - b;
+              });
+              baselineMs = sortedSamples[Math.floor(sortedSamples.length / 2)] || 0;
+              stats.baselineMs = baselineMs;
+            }
+            const threshold = Math.max(34, Math.round(baselineMs * 1.6));
+            if (lastPresent && (baselineMs > 0 || gap <= 1000) && gap > threshold) {
+              stats.gapsOver34 += 1;
+              stats.maxGapMs = Math.max(stats.maxGapMs, gap);
+              const recent = (window.__gmpDebug.events || [])
+                .slice(-5)
+                .map(function (item) {
+                  return item.name;
+                });
+              const entry = {
+                t: Math.round(now),
+                gapMs: gap,
+                baselineMs: baselineMs,
+                mediaTime: Math.round(mediaTime * 1000) / 1000,
+                recentEvents: recent,
+              };
+              stats.gapEvents.push(entry);
+              if (stats.gapEvents.length > 100) stats.gapEvents.shift();
+              debugEvent("frame-gap", entry);
+            }
+            if (mediaTime + 0.5 < lastMediaTime) {
+              debugEvent("loop-boundary", {
+                key: media.key,
+                from: Math.round(lastMediaTime * 1000) / 1000,
+                to: Math.round(mediaTime * 1000) / 1000,
+              });
+            }
+          }
+          lastPresent = now;
+          lastMediaTime = mediaTime;
+          stats.frames += 1;
+          if (stats.frames % 30 === 0) sampleQuality();
+          requestFrame();
+        };
+        const resetFrameBaseline = function () {
+          lastPresent = 0;
+          lastMediaTime = 0;
+          baselineMs = 0;
+          intervalSamples.length = 0;
+        };
+        video.addEventListener("playing", resetFrameBaseline);
+        video.addEventListener("pause", resetFrameBaseline);
+        const requestFrame = function () {
+          if (cancelled) return;
+          if (typeof video.requestVideoFrameCallback === "function") {
+            try {
+              frameId = video.requestVideoFrameCallback(onFrame);
+              return;
+            } catch (err) {}
+          }
+          frameId = requestAnimationFrame(function (now) {
+            if (cancelled) return;
+            onFrame(now, null);
+            requestFrame();
+          });
+        };
+        requestFrame();
+        const updateOverlay = function () {
+          try {
+            let el = document.getElementById("gmp-debug-overlay");
+            if (!el) {
+              el = document.createElement("div");
+              el.id = "gmp-debug-overlay";
+              el.style.cssText =
+                "position:fixed;left:4px;right:4px;bottom:130px;z-index:2147483647;background:rgba(0,0,0,.82);color:#7dff9a;font:15px/1.25 monospace;padding:4px 6px;border-radius:4px;pointer-events:none;white-space:pre-wrap;word-break:break-all;";
+              document.body.appendChild(el);
+            }
+            const session = videoSessionRef.current;
+            let seq = "";
+            if (session && session.tracks) {
+              seq = Object.values(session.tracks)
+                .map(function (t) {
+                  return (t.track && t.track.type ? t.track.type.charAt(0) : "?") + (t.sequenceMode ? "S" : "P");
+                })
+                .join("");
+            }
+            const lastEvent = (window.__gmpDebug.events || [])
+              .slice(-1)
+              .map(function (e) {
+                return e.name;
+              })[0];
+            const lastGap = stats.gapEvents[stats.gapEvents.length - 1];
+            const history = (window.__gmpDebug.events || [])
+              .filter(function (e) {
+                return (
+                  e.name !== "quality" &&
+                  e.name !== "frame-gap" &&
+                  e.name !== "heartbeat-start" &&
+                  e.name !== "heartbeat-done"
+                );
+              })
+              .slice(-6)
+              .map(function (e) {
+                return e.name.replace("local-", "");
+              })
+              .join(",");
+            const text =
+              "GMP " +
+              (media.external ? "ext" : "loc") +
+              " f=" +
+              stats.frames +
+              " gap=" +
+              stats.gapsOver34 +
+              " max=" +
+              stats.maxGapMs +
+              " base=" +
+              baselineMs +
+              " drop=" +
+              stats.dropped +
+              "/" +
+              stats.totalFrames +
+              " " +
+              (session ? (session.seamless ? "mse" : "proxy") : "-") +
+              (seq ? " " + seq : "") +
+              " last=" +
+              (lastEvent || "-") +
+              " k=" +
+              stats.key +
+              (lastGap
+                ? " lg=" +
+                  lastGap.gapMs +
+                  "@" +
+                  lastGap.mediaTime +
+                  "[" +
+                  lastGap.recentEvents.join(",") +
+                  "]"
+                : "") +
+              " hist=" +
+              history;
+            el.textContent = text;
+            stats.sequenceMode = seq || null;
+          } catch (err) {}
+        };
+        const qualityTimer = setInterval(function () {
+          if (cancelled) return;
+          sampleQuality();
+          debugEvent("quality", {
+            key: stats.key,
+            frames: stats.frames,
+            baselineMs: baselineMs,
+            gapsOver34: stats.gapsOver34,
+            maxGapMs: stats.maxGapMs,
+            dropped: stats.dropped,
+            totalFrames: stats.totalFrames,
+          });
+          updateOverlay();
+        }, 1000);
+        return function () {
+          cancelled = true;
+          clearInterval(qualityTimer);
+          video.removeEventListener("playing", resetFrameBaseline);
+          video.removeEventListener("pause", resetFrameBaseline);
+          sampleQuality();
+          if (frameId != null && typeof video.cancelVideoFrameCallback === "function") {
+            try {
+              video.cancelVideoFrameCallback(frameId);
+            } catch (err) {}
+          } else if (frameId != null) {
+            cancelAnimationFrame(frameId);
+          }
+          debugEvent("video-end", {
+            key: stats.key,
+            frames: stats.frames,
+            gapsOver34: stats.gapsOver34,
+            maxGapMs: stats.maxGapMs,
+            dropped: stats.dropped,
+            totalFrames: stats.totalFrames,
+            gapEvents: stats.gapEvents.slice(-10),
+          });
+          window.__gmpDebug.stats.sessions.push(stats);
+          if (window.__gmpDebug.stats.current === stats) window.__gmpDebug.stats.current = null;
+        };
+      },
+      [media, videoSrc, videoLoading]
+    );
+
+    React.useEffect(
+      function () {
         function onKey(event) {
           const tag = event.target && event.target.tagName;
           if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
@@ -3244,14 +3784,57 @@
       } catch (err) {}
     }
 
+    function scheduleLocalStandby() {
+      const key = localLoopCandidateRef.current;
+      if (!key || !media || media.key !== key || localStandbyFor === key) return;
+      if (localStandbyTimerRef.current) return;
+      const arm = function () {
+        localStandbyTimerRef.current = null;
+        if (localLoopCandidateRef.current !== key) return;
+        if (gestureRef.current) {
+          localStandbyTimerRef.current = window.setTimeout(arm, 180);
+          return;
+        }
+        debugEvent("local-standby-mount", { key: key });
+        setLocalStandbyFor(key);
+      };
+      // Mount/fetch/decode the standby only after the active clip has painted its first frames,
+      // so two decoders do not compete during startup.
+      localStandbyTimerRef.current = window.setTimeout(arm, 350);
+    }
+
     function handleVideoPlay(event) {
       if (event && event.currentTarget && videoRef.current && event.currentTarget !== videoRef.current) return;
+      // Some engines only report a finite duration after metadata/play; keep the short-loop
+      // candidate fresh here as a fallback so the standby still mounts for short local clips.
+      if (media && media.type === "video" && !media.external && !localLoopCandidateRef.current) {
+        const active = videoRef.current;
+        const duration = Number(active && active.duration);
+        if (duration > 0 && duration <= 30) localLoopCandidateRef.current = media.key;
+      }
       setNeedsPlayClick(false);
+      setVideoPlaying(true);
+      debugEvent("video-play", {
+        key: media && media.key,
+        external: !!(media && media.external),
+        time: videoRef.current ? Math.round((videoRef.current.currentTime || 0) * 1000) / 1000 : 0,
+      });
+      const playingSession = videoSessionRef.current;
+      if (playingSession && playingSession.seamless && playingSession.startMonitor) {
+        playingSession.startMonitor();
+      }
+      scheduleLocalStandby();
       sendClimaxHeartbeat("playing");
     }
 
     function handleVideoPause(event) {
       if (event && event.currentTarget && videoRef.current && event.currentTarget !== videoRef.current) return;
+      // Natural end fires pause just before ended; the loop swap immediately replays the clip,
+      // so it is not a paused state. Sending a paused heartbeat here fired GraphQL at every
+      // loop boundary and added a 70-120ms gap.
+      if (event && event.currentTarget && event.currentTarget.ended) return;
+      setVideoPlaying(false);
+      debugEvent("video-pause", { key: media && media.key });
       sendClimaxHeartbeat("paused");
     }
 
@@ -3259,8 +3842,10 @@
       const video = event && event.currentTarget;
       if (!video || !media || media.external) return;
       const duration = Number(video.duration);
-      // Short local clips get a preloaded standby element for a seamless boundary swap.
-      setLocalStandbyFor(duration > 0 && duration <= 30 ? media.key : null);
+      // Remember short local clips; the standby element is mounted only after first playback
+      // frames + idle (see scheduleLocalStandby), not while startup decode is happening.
+      localLoopCandidateRef.current = duration > 0 && duration <= 30 ? media.key : null;
+      debugEvent("local-metadata", { key: media.key, duration: duration });
     }
 
     function handleVideoEnded(event) {
@@ -3278,16 +3863,16 @@
             video.classList.add("gallery-mixed-player-slot-hidden");
             standby.muted = false;
             standby.volume = 1;
-            try {
-              standby.currentTime = 0;
-            } catch (err) {}
+            // Do not seek the standby at the boundary: it is already sitting at the nudged
+            // first frame (~20ms). Seeking to 0 here was adding a 76-172ms decode gap.
             const playPromise = standby.play();
             if (playPromise && playPromise.catch) playPromise.catch(function () {});
             video.muted = true;
             try {
               video.pause();
-              video.currentTime = 0;
+              video.currentTime = 0.02;
             } catch (err) {}
+            debugEvent("local-loop-swap", { key: media.key, standby: true });
             sendClimaxHeartbeat("playing");
             return;
           } catch (err) {}
@@ -3306,6 +3891,7 @@
         } catch (err) {}
         return;
       }
+      debugEvent("loop-replay", { key: media && media.key, external: !!(media && media.external) });
       try {
         video.currentTime = 0;
       } catch (err) {}
@@ -3355,7 +3941,10 @@
     return h(
       "div",
       {
-        className: "gallery-mixed-player" + (menuOpen ? " gallery-mixed-player-menu-open" : ""),
+        className:
+          "gallery-mixed-player" +
+          (menuOpen ? " gallery-mixed-player-menu-open" : "") +
+          (videoPlaying ? " gallery-mixed-player-video-playing" : ""),
         ref: containerRef,
       },
       h("div", {
@@ -3696,9 +4285,10 @@
                               preload: "auto",
                               "aria-hidden": "true",
                               onLoadedMetadata: function (event) {
-                                // Nudge Gecko to buffer the first frame so the loop swap has data.
+                                // Nudge Gecko to decode/buffer the first frame while hidden so the
+                                // swap can call play() without a seek delay at the loop boundary.
                                 try {
-                                  if (event.currentTarget.readyState < 2) event.currentTarget.currentTime = 0.001;
+                                  if (event.currentTarget.readyState < 2) event.currentTarget.currentTime = 0.02;
                                 } catch (err) {}
                               },
                               onPlay: handleVideoPlay,

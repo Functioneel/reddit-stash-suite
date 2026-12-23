@@ -30,6 +30,12 @@
   opacity: 0.3;
 }
 
+/* Gecko/Android: drop the full-screen ambient layer while a video is playing so compositing
+   only touches the video surface (removes residual decode/composite micro-stutter). */
+.gallery-mixed-player-video-playing .gallery-mixed-player-backdrop {
+  opacity: 0;
+}
+
 /* Other installed plugins inject fixed floating buttons (DupeFinder / SceneMoverPathFix).
    Hide them only while the fullscreen player is mounted so they cannot overlap or steal touches. */
 body.gallery-mixed-player-active #df-button,

@@ -329,12 +329,21 @@ Job:
   and hide the peek only after `img.decode()` + two painted frames (no black transition frames).
   Swipe transitions are non-blocking, batch transforms in `requestAnimationFrame` and freeze the
   current video while dragging. Blink/Chrome phones stream external videos via same-origin
-  `/gmp-proxy` with a hidden-slot proxy prewarm (and preload next/prev video URLs) so adoption on
-  swipe starts immediately; Gecko/Iceraven phones keep buffered MSE playback for smooth decode.
-  The More panel overlays the stage instead of reflowing it, third-party floating buttons are
-  hidden while the player is open, a dim stretched thumb/poster backdrop fills letterbox areas
-  (no CSS blur/transform layer, which caused Gecko playback drops; last frame restored while
-  loading), and short local videos swap to a preloaded standby element at loop boundaries.
+  `/gmp-proxy` with a paused hidden-slot proxy prewarm (detached preloaders only for local videos;
+  background warming waits for the active video's first frame + idle) so adoption on swipe starts
+  immediately. Gecko/Iceraven phones keep buffered MSE playback for smooth decode; MSE uses
+  `sequence`-mode segment reuse, ~1s segments paced between appends, extends loops only near the
+  end of the buffered timeline, and only prefetches next-clip bytes during playback (MP4Box parse
+  happens on swipe) so background work cannot stall the active clip. The More panel overlays the
+  stage instead of reflowing it, third-party floating buttons are hidden while the player is open,
+  a dim stretched thumb/poster backdrop fills letterbox areas (no CSS blur/transform layer; hidden
+  while a video is playing), coverless Stash scene screenshots (default SVG play icon) are
+  validated and dropped from posters/backdrops, last frame restored while loading, and short local
+  videos mount a standby element only after first frames + idle (natural-end pause is ignored and
+  the standby is not seeked at the boundary). Periodic Climax heartbeats are skipped while a video
+  plays and duplicate loop-boundary `playing` heartbeats are suppressed. Opt-in diagnostics:
+  `?gmp-debug=1` (or localStorage `gallery-mixed-player-debug=1`) logs frame gaps >1.6x the clip
+  baseline with nearby events and shows a small stats overlay via `window.__gmpDebug`.
 
 ## Agent HTTP API
 

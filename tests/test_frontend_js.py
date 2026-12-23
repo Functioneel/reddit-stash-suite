@@ -100,7 +100,7 @@ def test_gallery_mixed_player_resource_guards_present():
     assert "maxBlobUrls = isConstrainedViewport() ? 1 : 2" in text
     assert "videoBufferBytesLimit" in text
     assert "function ensureMp4Box()" in text
-    assert "await ensureMp4Box()" in text
+    assert "return ensureMp4Box()" in text
     assert "const effectivePreload = constrained ? Math.min(preloadCount, 1) : preloadCount;" in text
     assert "const workers = constrained ? 1 : Math.min(3, targets.length);" in text
     yml_path = os.path.join(ROOT, "plugins", "gallery-mixed-player", "gallery-mixed-player.yml")
@@ -150,17 +150,61 @@ def test_gallery_mixed_player_mobile_navigation_guards_present():
     assert "const preloadMediaVideo = React.useCallback(" in text
     assert "const disposeVideoPreloader = React.useCallback(" in text
     assert "videoPreloadersRef.current" in text
-    assert "const playPromise = video.play();" in text
     assert "revealRaf1 = requestAnimationFrame(function () {" in text
     assert "revealRaf2 = requestAnimationFrame(revealCurrent);" in text
+    # Hidden prewarm/preloaders stay paused (never play()) and background warming waits for the
+    # active video's first presented frame + idle.
+    assert "function afterPlaybackIdle(video, callback, timeoutMs)" in text
+    assert 'video.addEventListener("loadedmetadata", nudgeFirstFrame' in text
+    assert 'videoEl.addEventListener("loadedmetadata", nudgeFirstFrame' in text
+    assert "const playPromise = videoEl.play();" not in text
+    assert "const playPromise = video.play();" not in text
+    assert "window.setTimeout(startPrepare, 180);" in text
+    assert "if (gestureRef.current) return;" in text
     # Server-side cache prefetch + cached static Range fast path + faster MSE warmup.
     assert "function proxyMediaUrl(src)" in text
     assert "function requestServerPrefetch(src)" in text
     assert 'proxyMediaUrl(src) + "&prefetch=1"' in text
     assert 'proxyMediaUrl(src) + "&wait=1"' in text
-    assert 'proxyMediaUrl(item.src) + "&wait=1"' in text
+    assert "External clips are covered by the server prefetch" in text
     assert "fetch(mediaFetchUrl(mediaSrc)" in text
     assert "const WARM_LOOPS = 1;" in text
+    # Gecko prewarm only fetches/caches bytes; MP4Box parse stays off the current playback path.
+    assert 'debugEvent("prewarm-buffer", {' in text
+    assert "parsing now happens on the swipe path from the cached buffer." in text
+    # Coverless Stash scenes return a tiny SVG screenshot: validate once before using as poster/backdrop.
+    assert "function validatePosterUrl(src)" in text
+    assert 'headers: { Range: "bytes=0-2047" }' in text
+    assert 'if (type.indexOf("image/") !== 0 || type.indexOf("svg") >= 0) return false;' in text
+    assert "if (!item.poster || !isLocalScenePoster(item.poster)) return null;" in text
+    assert 'isLocalScenePoster(stored) ? "" : stored' in text
+    # Gecko MSE: sequence-mode re-appends, small paced segments, near-end loop extension.
+    assert 'sb.mode = "sequence";' in text
+    assert "sequenceMode: sequenceMode," in text
+    assert "const SEGMENT_SAMPLES = constrainedGecko ? 30 : 120;" in text
+    assert "paced: constrainedGecko && loopIndex > 0," in text
+    assert "const firstDelay = Math.min(1200, Math.max(200, (clipDuration || 1) * 300));" in text
+    assert "const ahead = loopsQueued * clipDuration - current;" in text
+    assert "if (ahead < lead && loopsQueued < want) queueLoop(loopsQueued);" in text
+    assert "const PRUNE_BATCH_LOOPS = constrainedGecko ? 8 : 1;" in text
+    assert "playingSession.startMonitor();" in text
+    # Gecko hides the ambient backdrop while a video is playing.
+    assert ".gallery-mixed-player-video-playing .gallery-mixed-player-backdrop {" in css
+    # Climax periodic heartbeat skipped while an active video plays; duplicate loop-boundary
+    # "playing" heartbeats and natural-end pause events are suppressed; opt-in debug diagnostics.
+    assert "Skip periodic transport while an active video is playing" in text
+    assert 'if (state === "playing" && climax.lastSentPlayingKey === stateKey) return;' in text
+    assert "if (event && event.currentTarget && event.currentTarget.ended) return;" in text
+    assert "function debugEvent(name, data)" in text
+    assert "window.__gmpDebug" in text
+    assert 'debugEvent("frame-gap", entry);' in text
+    # Local short-video standby mounts after first frames + idle, not at metadata time; natural
+    # end is not treated as paused; the standby is not seeked at the boundary.
+    assert "const localLoopCandidateRef = React.useRef(null);" in text
+    assert "const localStandbyTimerRef = React.useRef(null);" in text
+    assert "localStandbyTimerRef.current = window.setTimeout(arm, 350);" in text
+    assert 'debugEvent("local-metadata", { key: media.key, duration: duration });' in text
+    assert "Do not seek the standby at the boundary" in text
     # More panel overlay + hidden third-party floaters + safe area caption.
     assert ".gallery-mixed-player-backdrop {" in css
     assert "filter: blur(" not in css and "filter: brightness(" not in css
