@@ -286,3 +286,12 @@ decoder sessions competing**, plus the old local loop mechanism.
   (was 26-36 renderFps with drops). Video-only clips have no audio SourceBuffer and work through
   the same video-only start path. Verify audio-bearing clips separately in `dumpsys
   media.audio_flinger` (AudioTrack add with frames written); Chrome native path is unaffected.
+- **Long 60 s gallery clips were still worse after the transition fix.** 44 of 334 Reddit files
+  (58 s / 60 s clips, up to 58.6 MB) exceeded the 32 MB `LOCAL_MSE_MAX_BYTES` cap and silently
+  fell back to the old native `<video>` path, which has the audio-startup stall, native loop seek
+  and no paced MSE path. Raised the local MSE cap to 96 MB (covers every gallery clip) and the
+  mobile in-memory buffer cache limit to 128 MB (two largest clips). Verified 54.7 MB scene 2726
+  direct and after swipe from 1414: hardware decoder starts at ~58-60 renderFps, `discard=0`,
+  and swiping 1415 -> 1416 is also immediate on the MSE path. If a clip is still perceptibly
+  worse, compare source frame rate: 50/25/24 fps sources duplicated to 60 fps can show cadence
+  judder, while 30/60 fps sources have uniform duplication/no duplication.

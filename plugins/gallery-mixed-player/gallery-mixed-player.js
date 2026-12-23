@@ -679,7 +679,7 @@
 
   // Short local H.264 clips are played through the same continuous MSE timeline as external
   // clips on Gecko/Android. One decoder, no second standby element, and no native loop seek gap.
-  const LOCAL_MSE_MAX_BYTES = 32 * 1024 * 1024;
+  const LOCAL_MSE_MAX_BYTES = 96 * 1024 * 1024;
   function isLocalMseEligible(item) {
     if (!item || item.type !== "video" || item.external || !item.src) return false;
     if (!isGeckoConstrained() || item.heavyDecode) return false;
@@ -1342,7 +1342,8 @@
     const preloadLimitRef = React.useRef(2);
     preloadLimitRef.current = isConstrainedViewport() ? 1 : 2;
     const VIDEO_FETCH_CONCURRENCY = 3;
-    const videoBufferBytesLimit = isConstrainedViewport() ? 40 * 1024 * 1024 : 64 * 1024 * 1024;
+    // Keep at least two of the largest transcoded 60 s clips (58.6 MB each) in memory.
+    const videoBufferBytesLimit = 128 * 1024 * 1024;
 
     const clearVideoBlobCache = React.useCallback(function () {
       for (const url of videoBlobCacheRef.current.values()) {
