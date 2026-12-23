@@ -230,7 +230,7 @@ decoder sessions competing**, plus the old local loop mechanism.
   - Close all tabs or old player tabs pollute the decoder log. `am force-stop` restores old tabs on
     next launch; use the tabs UI to close extras. Launched `gallery=` URLs should show tab count 1.
   - Prefer intents for navigation:
-    `adb shell am start -a android.intent.action.VIEW -d 'https://stash.functioneel.my.id/?gallery-mixed-player=1&gmp-debug=1&gallery=<galleryId>&item=0' io.github.forkmaintainers.iceraven`
+    `adb shell am start -a android.intent.action.VIEW -d 'https://stash.domain.com/?gallery-mixed-player=1&gmp-debug=1&gallery=<galleryId>&item=0' io.github.forkmaintainers.iceraven`
   - Do **not** type URLs with `adb shell input text` unless the address bar is focused and verified:
     it drops characters, and unfocused key events hit player shortcuts (`o` = download+O+1,
     `r` = Favorite, `f` = fullscreen, `Enter` = open source). One accidental `o` on a placeholder
@@ -261,8 +261,7 @@ decoder sessions competing**, plus the old local loop mechanism.
   Originals backup: `/mnt/4tb/mappie-reddit-originals.tar`. After replacing files run Stash
   `metadataScan` on `/mnt/4tb/mappie/Reddit` with `rescan:true` and all `scanGenerate*:false`.
   Scene 2766 measured ~16.9 ms mean / 16.5 ms median frame interval at 60 fps (vs ~20 ms 50 fps),
-  hardware decoder `renderFps=60`, `discard=0-1`. One non-gallery Reddit scene
-  (`/Reddit/reddit/Functioneel/11gkjke ftv1khzpvela1.mp4`) was intentionally left unchanged.
+  hardware decoder `renderFps=60`, `discard=0-1`. 
 - **Chrome Android black flickers** were video-element/layer churn, separate from Gecko MSE:
   disable the hidden standby loop swap on Blink (native `<video loop>` loops fine there), keep one
   persistent local `<video>` key across consecutive local clips instead of remounting per swipe,
