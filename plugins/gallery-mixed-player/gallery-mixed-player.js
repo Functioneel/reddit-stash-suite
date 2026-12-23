@@ -22,8 +22,8 @@
     return URL.createObjectURL(blob);
   }
 
-  // Remux a downloaded progressive MP4 into MediaSource segments with MP4Box.js.
-  // This avoids Firefox Android's slow Blob-URL media reads (Bug 2047243/2056444).
+  // Remux an external MP4 into a continuously-extended MediaSource timeline using MP4Box.js.
+  // Concatenating multiple timestamp-shifted copies avoids the native loop seek stutter.
   function startMsePlayback(session, buffer, onReady, onError) {
     const mp4boxLib = window.MP4Box || (typeof MP4Box !== "undefined" ? MP4Box : null);
     if (!mp4boxLib) {
@@ -31,41 +31,95 @@
       return;
     }
     const mediaSource = session.mediaSource;
+    const video = session.video;
+    if (!video) {
+      onError("Video element unavailable");
+      return;
+    }
     const mp4 = mp4boxLib.createFile();
-    const infos = {};
+    const tracks = {};
+    const WARM_LOOPS = 3;
+    const KEEP_BEHIND_LOOPS = 6;
+    const AHEAD_LOOPS = 4;
+    let tracksExpected = 0;
+    let tracksDone = 0;
+    let clipDuration = 0;
+    let loopsQueued = 0;
+    let started = false;
     session.mp4 = mp4;
-    session.infos = infos;
+    session.seamless = true;
+    session.tracks = tracks;
 
-    function checkDone() {
-      if (session.cancelled) return;
-      const ids = Object.keys(infos);
-      if (!ids.length) return;
-      for (const id of ids) {
-        const info = infos[id];
-        if (info.updating || info.queue.length || !info.isLast) return;
-      }
-      if (mediaSource.readyState === "open" && !session.ended) {
-        session.ended = true;
-        try {
-          mediaSource.endOfStream();
-        } catch (err) {}
-        if (!session.ready) {
-          // Start playback only once every MSE segment is appended and the stream is closed;
-          // starting while source buffers are still updating causes mobile stutter.
-          session.ready = true;
-          onReady();
+    function getBoxType(dv, off) {
+      return String.fromCharCode(
+        dv.getUint8(off),
+        dv.getUint8(off + 1),
+        dv.getUint8(off + 2),
+        dv.getUint8(off + 3)
+      );
+    }
+
+    function patchSegment(segBuffer, offsetTicks, seqAdd) {
+      const copy = segBuffer.slice(0);
+      const dv = new DataView(copy);
+      let off = 0;
+      while (off + 8 <= copy.byteLength) {
+        let size = dv.getUint32(off);
+        const typ = getBoxType(dv, off + 4);
+        if (size === 1) size = Number(dv.getBigUint64(off + 8));
+        if (size < 8) break;
+        if (typ === "moof") {
+          let p = off + 8;
+          while (p + 8 <= off + size) {
+            let sz = dv.getUint32(p);
+            const t = getBoxType(dv, p + 4);
+            if (sz === 1) sz = Number(dv.getBigUint64(p + 8));
+            if (sz === 0) sz = off + size - p;
+            if (t === "mfhd" && seqAdd) {
+              dv.setUint32(p + 12, dv.getUint32(p + 12) + seqAdd);
+            } else if (t === "traf") {
+              let q = p + 8;
+              while (q + 8 <= p + sz) {
+                let s2 = dv.getUint32(q);
+                const t2 = getBoxType(dv, q + 4);
+                if (s2 === 1) s2 = Number(dv.getBigUint64(q + 8));
+                if (s2 === 0) s2 = p + sz - q;
+                if (t2 === "tfdt") {
+                  const ver = dv.getUint8(q + 8);
+                  if (ver === 1) {
+                    dv.setBigUint64(q + 12, dv.getBigUint64(q + 12) + BigInt(offsetTicks));
+                  } else {
+                    dv.setUint32(q + 12, dv.getUint32(q + 12) + offsetTicks);
+                  }
+                }
+                q += s2;
+              }
+            }
+            p += sz;
+          }
         }
+        off += size;
       }
+      return copy;
+    }
+
+    function trySetDuration() {
+      if (!clipDuration) return;
+      const list = Object.values(tracks);
+      if (!list.length) return;
+      if (list.some((t) => t.updating || t.queue.length)) return;
+      const target = Math.max(clipDuration * WARM_LOOPS, clipDuration * loopsQueued);
+      try {
+        if (!isFinite(mediaSource.duration) || Math.abs(mediaSource.duration - target) > 0.01) {
+          mediaSource.duration = target;
+        }
+      } catch (err) {}
     }
 
     function pump(id) {
       if (session.cancelled) return;
-      const info = infos[id];
-      if (!info) return;
-      if (info.updating || !info.queue.length) {
-        checkDone();
-        return;
-      }
+      const info = tracks[id];
+      if (!info || info.updating || !info.queue.length) return;
       const item = info.queue.shift();
       info.updating = true;
       info.sb.addEventListener(
@@ -73,31 +127,93 @@
         function () {
           info.updating = false;
           if (session.cancelled) return;
-          if (item.sampleNum && mp4.releaseUsedSamples) {
-            try {
-              mp4.releaseUsedSamples(id, item.sampleNum);
-            } catch (err) {}
+          if (item.remove) {
+            info.removedUntil = item.remove[1];
+            info.pendingRemoveUntil = null;
           }
-          if (item.init) info.initDone = true;
-          if (item.isLast) info.isLast = true;
+          if (item.last) {
+            info.appendedLoop = Math.max(info.appendedLoop || 0, item.loop + 1);
+          }
           pump(id);
-          checkDone();
+          maybeStart();
+          trySetDuration();
         },
         { once: true }
       );
       try {
-        info.sb.appendBuffer(item.buffer);
+        if (item.remove) info.sb.remove(item.remove[0], item.remove[1]);
+        else info.sb.appendBuffer(item.buffer);
       } catch (err) {
         info.updating = false;
         onError("MSE append failed: " + errorMessage(err));
       }
     }
 
-    mp4.onReady = function (info) {
+    function queueLoop(loopIndex) {
+      if (session.cancelled) return;
+      for (const info of Object.values(tracks)) {
+        if (loopIndex === 0 && info.init) {
+          info.queue.push({ buffer: info.init, loop: null, last: false, init: true });
+        }
+        info.base.forEach(function (segBuffer, index) {
+          info.queue.push({
+            buffer: patchSegment(
+              segBuffer,
+              loopIndex * info.loopTicks,
+              loopIndex * info.base.length
+            ),
+            loop: loopIndex,
+            last: index === info.base.length - 1,
+            init: false,
+          });
+        });
+        pump(info.track.id);
+      }
+      loopsQueued++;
+    }
+
+    function monitor() {
+      if (session.cancelled || !clipDuration) return;
+      const current = Number(video.currentTime) || 0;
+      const currentLoop = Math.max(0, Math.floor(current / clipDuration));
+      const want = currentLoop + AHEAD_LOOPS;
+      while (loopsQueued < want) queueLoop(loopsQueued);
+      const removeUntil = Math.max(0, (currentLoop - KEEP_BEHIND_LOOPS) * clipDuration);
+      for (const info of Object.values(tracks)) {
+        const accounted = Math.max(info.removedUntil || 0, info.pendingRemoveUntil || 0);
+        if (removeUntil > accounted + 0.5) {
+          info.pendingRemoveUntil = removeUntil;
+          info.queue.push({ remove: [accounted, removeUntil], loop: null, last: false });
+          pump(info.track.id);
+        }
+      }
+      trySetDuration();
+    }
+
+    function maybeStart() {
+      if (started || session.cancelled) return;
+      const list = Object.values(tracks);
+      if (!list.length) return;
+      if (!list.every((t) => (t.appendedLoop || 0) >= WARM_LOOPS)) return;
+      started = true;
+      session.ready = true;
+      trySetDuration();
+      onReady();
+      monitor();
+      session.monitorTimer = setInterval(monitor, 400);
+    }
+
+    function beginLoops() {
       if (session.cancelled) return;
       try {
-        if (mediaSource.readyState === "open") mediaSource.duration = info.duration / info.timescale;
+        mp4.stop();
       } catch (err) {}
+      for (let k = 0; k < WARM_LOOPS; k++) queueLoop(k);
+    }
+
+    mp4.onReady = function (info) {
+      if (session.cancelled) return;
+      clipDuration = info.duration / info.timescale;
       for (const track of info.tracks) {
         if (track.type !== "video" && track.type !== "audio") continue;
         const mime =
@@ -105,30 +221,42 @@
         if (!window.MediaSource || !window.MediaSource.isTypeSupported(mime)) continue;
         try {
           const sb = mediaSource.addSourceBuffer(mime);
-          infos[track.id] = { sb: sb, queue: [], updating: false, isLast: false, initDone: false };
+          tracks[track.id] = {
+            track: track,
+            sb: sb,
+            queue: [],
+            updating: false,
+            base: [],
+            init: null,
+            loopTicks: Math.round(clipDuration * track.timescale),
+            removedUntil: 0,
+            pendingRemoveUntil: 0,
+            appendedLoop: 0,
+          };
           mp4.setSegmentOptions(track.id, sb, { nbSamples: 1000 });
+          tracksExpected++;
         } catch (err) {}
       }
-      if (!Object.keys(infos).length) {
+      if (!tracksExpected) {
         onError("No supported video/audio tracks for MSE");
         return;
       }
       const initSegs = mp4.initializeSegmentation("per-track");
       for (const seg of initSegs) {
-        const info = infos[seg.id];
-        if (!info) continue;
-        info.queue.push({ buffer: seg.buffer, sampleNum: 0, isLast: false, init: true });
-        pump(seg.id);
+        if (tracks[seg.id]) tracks[seg.id].init = seg.buffer;
       }
       mp4.start();
     };
 
     mp4.onSegment = function (id, user, segmentBuffer, sampleNum, isLast) {
       if (session.cancelled) return;
-      const info = infos[id];
+      const info = tracks[id];
       if (!info) return;
-      info.queue.push({ buffer: segmentBuffer, sampleNum: sampleNum, isLast: !!isLast, init: false });
-      pump(id);
+      info.base.push(segmentBuffer.slice(0));
+      if (isLast) {
+        tracksDone++;
+        if (tracksDone >= tracksExpected) beginLoops();
+      }
     };
     mp4.onError = function (err) {
       onError("MP4 parse error: " + err);
@@ -1927,6 +2055,7 @@
                   "sourceopen",
                   function () {
                     if (session.cancelled) return;
+                    session.video = videoRef.current;
                     startMsePlayback(
                       session,
                       buffer,
@@ -1955,6 +2084,7 @@
             }
             const blobUrl = URL.createObjectURL(new Blob([buffer], { type: "video/mp4" }));
             session.url = blobUrl;
+            session.seamless = false;
             setExternalVideoSrc({ key: media.src, url: blobUrl });
             setVideoLoading(false);
           })
@@ -1971,6 +2101,10 @@
             try {
               controller.abort();
             } catch (err) {}
+          }
+          if (session.monitorTimer) {
+            clearInterval(session.monitorTimer);
+            session.monitorTimer = null;
           }
           if (session.mp4) {
             try {
@@ -1992,8 +2126,14 @@
       function () {
         const video = videoRef.current;
         if (!media || media.type !== "video" || !video || !videoSrc || videoLoading) return;
-        video.loop = true;
-        video.setAttribute("loop", "");
+        const seamless = !!(
+          media.external &&
+          videoSessionRef.current &&
+          videoSessionRef.current.seamless
+        );
+        video.loop = !seamless;
+        if (seamless) video.removeAttribute("loop");
+        else video.setAttribute("loop", "");
         video.playsInline = true;
         video.setAttribute("playsinline", "");
         video.setAttribute("webkit-playsinline", "");
@@ -2388,6 +2528,18 @@
                         // Some mobile browsers ignore the loop attribute; force an immediate replay.
                         const video = (event && event.currentTarget) || videoRef.current;
                         if (!video) return;
+                        const activeSession = videoSessionRef.current;
+                        if (activeSession && activeSession.seamless) {
+                          // Seamless MSE should extend before ending; if it did end, resume from
+                          // the earliest still-buffered position instead of a pruned timestamp 0.
+                          try {
+                            const ranges = video.buffered;
+                            if (ranges.length) video.currentTime = ranges.start(ranges.length - 1);
+                            const p = video.play();
+                            if (p && p.catch) p.catch(function () {});
+                          } catch (err) {}
+                          return;
+                        }
                         try {
                           video.currentTime = 0;
                         } catch (err) {}
