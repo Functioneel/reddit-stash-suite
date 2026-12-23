@@ -124,20 +124,19 @@
   -webkit-user-drag: none;
 }
 
-/* Fade/scale only images; animating transform on <video> causes start stutter on mobile. */
-img.gallery-mixed-player-media {
-  animation: gallery-mixed-player-media-in 200ms cubic-bezier(0.22, 0.61, 0.36, 1);
+.gallery-mixed-player-peek {
+  pointer-events: none;
 }
 
-@keyframes gallery-mixed-player-media-in {
-  from {
-    opacity: 0.72;
-    transform: scale(0.985);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
+.gallery-mixed-player-peek-fallback {
+  padding: 2rem;
+  color: #d8deea;
+  font-size: 1rem;
+  text-align: center;
+}
+
+.gallery-mixed-player-loading-subtle {
+  background: transparent;
 }
 
 .gallery-mixed-player-embed {

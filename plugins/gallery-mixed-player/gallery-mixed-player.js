@@ -22,6 +22,133 @@
     return URL.createObjectURL(blob);
   }
 
+  // Remux a downloaded progressive MP4 into MediaSource segments with MP4Box.js.
+  // This avoids Firefox Android's slow Blob-URL media reads (Bug 2047243/2056444).
+  function startMsePlayback(session, buffer, onReady, onError) {
+    const mp4boxLib = window.MP4Box || (typeof MP4Box !== "undefined" ? MP4Box : null);
+    if (!mp4boxLib) {
+      onError("MP4Box unavailable");
+      return;
+    }
+    const mediaSource = session.mediaSource;
+    const mp4 = mp4boxLib.createFile();
+    const infos = {};
+    session.mp4 = mp4;
+    session.infos = infos;
+
+    function checkDone() {
+      if (session.cancelled) return;
+      const ids = Object.keys(infos);
+      if (!ids.length) return;
+      for (const id of ids) {
+        const info = infos[id];
+        if (info.updating || info.queue.length || !info.isLast) return;
+      }
+      if (mediaSource.readyState === "open" && !session.ended) {
+        session.ended = true;
+        try {
+          mediaSource.endOfStream();
+        } catch (err) {}
+      }
+    }
+
+    function pump(id) {
+      if (session.cancelled) return;
+      const info = infos[id];
+      if (!info) return;
+      if (info.updating || !info.queue.length) {
+        checkDone();
+        return;
+      }
+      const item = info.queue.shift();
+      info.updating = true;
+      info.sb.addEventListener(
+        "updateend",
+        function () {
+          info.updating = false;
+          if (session.cancelled) return;
+          if (item.sampleNum && mp4.releaseUsedSamples) {
+            try {
+              mp4.releaseUsedSamples(id, item.sampleNum);
+            } catch (err) {}
+          }
+          if (item.init) info.initDone = true;
+          if (item.isLast) info.isLast = true;
+          if (!session.ready) {
+            const allInit =
+              Object.keys(infos).length > 0 &&
+              Object.keys(infos).every(function (key) {
+                return infos[key].initDone;
+              });
+            if (allInit) {
+              session.ready = true;
+              onReady();
+            }
+          }
+          pump(id);
+          checkDone();
+        },
+        { once: true }
+      );
+      try {
+        info.sb.appendBuffer(item.buffer);
+      } catch (err) {
+        info.updating = false;
+        onError("MSE append failed: " + errorMessage(err));
+      }
+    }
+
+    mp4.onReady = function (info) {
+      if (session.cancelled) return;
+      try {
+        if (mediaSource.readyState === "open") mediaSource.duration = info.duration / info.timescale;
+      } catch (err) {}
+      for (const track of info.tracks) {
+        if (track.type !== "video" && track.type !== "audio") continue;
+        const mime =
+          (track.type === "video" ? "video/mp4" : "audio/mp4") + '; codecs="' + track.codec + '"';
+        if (!window.MediaSource || !window.MediaSource.isTypeSupported(mime)) continue;
+        try {
+          const sb = mediaSource.addSourceBuffer(mime);
+          infos[track.id] = { sb: sb, queue: [], updating: false, isLast: false, initDone: false };
+          mp4.setSegmentOptions(track.id, sb, { nbSamples: 1000 });
+        } catch (err) {}
+      }
+      if (!Object.keys(infos).length) {
+        onError("No supported video/audio tracks for MSE");
+        return;
+      }
+      const initSegs = mp4.initializeSegmentation("per-track");
+      for (const seg of initSegs) {
+        const info = infos[seg.id];
+        if (!info) continue;
+        info.queue.push({ buffer: seg.buffer, sampleNum: 0, isLast: false, init: true });
+        pump(seg.id);
+      }
+      mp4.start();
+    };
+
+    mp4.onSegment = function (id, user, segmentBuffer, sampleNum, isLast) {
+      if (session.cancelled) return;
+      const info = infos[id];
+      if (!info) return;
+      info.queue.push({ buffer: segmentBuffer, sampleNum: sampleNum, isLast: !!isLast, init: false });
+      pump(id);
+    };
+    mp4.onError = function (err) {
+      onError("MP4 parse error: " + err);
+    };
+
+    try {
+      buffer.fileStart = 0;
+      mp4.appendBuffer(buffer);
+      mp4.flush();
+      session.buffer = null;
+    } catch (err) {
+      onError("MP4 open failed: " + errorMessage(err));
+    }
+  }
+
   function sleep(ms) {
     return new Promise(function (resolve) {
       setTimeout(resolve, ms);
@@ -273,6 +400,14 @@
     return null;
   }
 
+  function placeholderPoster(url) {
+    const match = String(url || "").match(
+      /^https?:\/\/media\.redgifs\.com\/(.+?)-(?:mobile|silent|poster)\.(?:mp4|jpe?g)(?:$|[?#])/i
+    );
+    if (match) return "https://media.redgifs.com/" + match[1] + "-poster.jpg";
+    return null;
+  }
+
   function placeholderSceneMap(gallery) {
     const map = {};
     for (const scene of (gallery && gallery.scenes) || []) {
@@ -299,7 +434,7 @@
         id: "placeholder-" + index,
         title: (gallery.title || "Placeholder") + " (not downloaded yet)",
         src: url,
-        poster: null,
+        poster: placeholderPoster(url),
         external: true,
         placeholderSceneId: sceneMap[url] || null,
       });
@@ -400,6 +535,7 @@
     const [downloadBusy, setDownloadBusy] = React.useState(false);
     const [downloadMessage, setDownloadMessage] = React.useState(null);
     const [menuOpen, setMenuOpen] = React.useState(false);
+    const [peek, setPeek] = React.useState(null);
     const [preloadCount, setPreloadCount] = React.useState(function () {
       try {
         const stored = Number(window.localStorage.getItem(PRELOAD_KEY));
@@ -413,6 +549,9 @@
     const loadTokenRef = React.useRef(0);
     const slideRef = React.useRef(null);
     const gestureRef = React.useRef(null);
+    const videoSessionRef = React.useRef(null);
+    const peekTokenRef = React.useRef(0);
+    const peekClearTimerRef = React.useRef(null);
     const climaxRef = React.useRef({
       configured: false,
       baseUrl: "",
@@ -840,7 +979,9 @@
         ? !media.external
           ? media.src
           : externalVideoSrc.key === media.src &&
-              videoBlobCacheRef.current.get(media.src) === externalVideoSrc.url
+              videoSessionRef.current &&
+              videoSessionRef.current.key === media.src &&
+              videoSessionRef.current.url === externalVideoSrc.url
             ? externalVideoSrc.url
             : null
         : null;
@@ -1313,9 +1454,24 @@
       node.style.willChange = "transform, opacity";
     }, []);
 
+    const clearPeekSoon = React.useCallback(function () {
+      if (peekClearTimerRef.current) clearTimeout(peekClearTimerRef.current);
+      peekClearTimerRef.current = setTimeout(function () {
+        peekClearTimerRef.current = null;
+        peekTokenRef.current++;
+        setPeek(null);
+      }, 240);
+    }, []);
+
     React.useEffect(
       function () {
         gestureRef.current = null;
+        peekTokenRef.current++;
+        if (peekClearTimerRef.current) {
+          clearTimeout(peekClearTimerRef.current);
+          peekClearTimerRef.current = null;
+        }
+        setPeek(null);
         setSlideStyle(0, 0, false, 1);
       },
       [media, itemIndex, galleryIndex, setSlideStyle]
@@ -1325,9 +1481,73 @@
       function () {
         return function () {
           gestureRef.current = null;
+          peekTokenRef.current++;
+          if (peekClearTimerRef.current) {
+            clearTimeout(peekClearTimerRef.current);
+            peekClearTimerRef.current = null;
+          }
         };
       },
       []
+    );
+
+    const findAdjacentItem = React.useCallback(
+      async function (direction) {
+        if (direction > 0) {
+          if (itemIndex + 1 < items.length) return items[itemIndex + 1];
+          for (let gi = galleryIndex + 1; gi < galleries.length; gi++) {
+            try {
+              const media = await loadGalleryMediaCached(galleries[gi].id, false);
+              if (media.items.length) return media.items[0];
+            } catch (err) {}
+          }
+        } else {
+          if (itemIndex > 0) return items[itemIndex - 1];
+          for (let gi = galleryIndex - 1; gi >= 0; gi--) {
+            try {
+              const media = await loadGalleryMediaCached(galleries[gi].id, false);
+              if (media.items.length) return media.items[media.items.length - 1];
+            } catch (err) {}
+          }
+        }
+        return null;
+      },
+      [galleries, galleryIndex, items, itemIndex, loadGalleryMediaCached]
+    );
+
+    const preparePeek = React.useCallback(
+      function (direction, gesture) {
+        if (peekClearTimerRef.current) {
+          clearTimeout(peekClearTimerRef.current);
+          peekClearTimerRef.current = null;
+        }
+        const token = ++peekTokenRef.current;
+        const local =
+          direction > 0
+            ? itemIndex + 1 < items.length
+              ? items[itemIndex + 1]
+              : null
+            : itemIndex > 0
+              ? items[itemIndex - 1]
+              : null;
+        if (local) {
+          gesture.peekReady = true;
+          gesture.peekPromise = Promise.resolve(local);
+          setPeek({ item: local, direction: direction });
+          return;
+        }
+        setPeek(null);
+        const promise = findAdjacentItem(direction).then(function (item) {
+          if (token === peekTokenRef.current) {
+            gesture.peekReady = true;
+            setPeek(item ? { item: item, direction: direction } : null);
+          }
+          return item;
+        });
+        gesture.peekReady = false;
+        gesture.peekPromise = promise;
+      },
+      [items, itemIndex, findAdjacentItem]
     );
 
     const onStageTouchStart = React.useCallback(function (event) {
@@ -1356,6 +1576,9 @@
         dx: 0,
         dy: 0,
         busy: false,
+        peekDirection: null,
+        peekPromise: null,
+        peekReady: false,
       };
     }, []);
 
@@ -1372,6 +1595,20 @@
         }
         const canNext = itemIndex + 1 < items.length || galleryIndex + 1 < galleries.length;
         const canPrev = itemIndex > 0 || galleryIndex > 0;
+        const primaryRaw = gesture.axis === "x" ? dx : dy;
+        const direction = primaryRaw < 0 ? 1 : -1;
+        if (gesture.peekDirection !== direction) {
+          gesture.peekDirection = direction;
+          const canDirection = direction > 0 ? canNext : canPrev;
+          if (canDirection) {
+            preparePeek(direction, gesture);
+          } else {
+            peekTokenRef.current++;
+            gesture.peekReady = true;
+            gesture.peekPromise = Promise.resolve(null);
+            setPeek(null);
+          }
+        }
         let outX = 0;
         let outY = 0;
         if (gesture.axis === "x") {
@@ -1385,22 +1622,27 @@
         }
         gesture.dx = outX;
         gesture.dy = outY;
-        const viewport = Math.max(window.innerWidth || 360, window.innerHeight || 640);
-        const distance = Math.abs(gesture.axis === "x" ? outX : outY);
-        const opacity = Math.max(0.55, 1 - distance / (viewport * 1.5));
-        setSlideStyle(outX, outY, false, opacity);
+        setSlideStyle(outX, outY, false, 1);
         if (event.cancelable) event.preventDefault();
       },
-      [itemIndex, items.length, galleryIndex, galleries.length, setSlideStyle]
+      [
+        itemIndex,
+        items.length,
+        galleryIndex,
+        galleries.length,
+        setSlideStyle,
+        preparePeek,
+      ]
     );
 
     const finishStageGesture = React.useCallback(
       function (cancelled) {
         const gesture = gestureRef.current;
         if (!gesture) return;
-        gestureRef.current = null;
         if (cancelled || !gesture.axis) {
+          gestureRef.current = null;
           setSlideStyle(0, 0, true, 1);
+          clearPeekSoon();
           return;
         }
         const primary = gesture.axis === "x" ? gesture.dx : gesture.dy;
@@ -1410,28 +1652,53 @@
         const elapsed = Math.max(1, Date.now() - gesture.at);
         const velocity = Math.abs(primary) / elapsed;
         const shouldAdvance = Math.abs(primary) >= threshold || (velocity > 0.45 && Math.abs(primary) >= 28);
-        if (!shouldAdvance) {
-          setSlideStyle(0, 0, true, 1);
-          return;
-        }
         const next = primary < 0;
         const canMove = next
           ? itemIndex + 1 < items.length || galleryIndex + 1 < galleries.length
           : itemIndex > 0 || galleryIndex > 0;
-        if (!canMove) {
+        if (!shouldAdvance || !canMove) {
+          gestureRef.current = null;
           setSlideStyle(0, 0, true, 1);
+          clearPeekSoon();
           return;
+        }
+        const direction = next ? 1 : -1;
+        if (gesture.peekDirection !== direction) {
+          gesture.peekDirection = direction;
+          preparePeek(direction, gesture);
         }
         const width = window.innerWidth || 360;
         const height = window.innerHeight || 640;
         const targetX = gesture.axis === "x" ? (next ? -width : width) : 0;
         const targetY = gesture.axis === "y" ? (next ? -height : height) : 0;
-        gestureRef.current = { busy: true };
-        setSlideStyle(targetX, targetY, true, 0.35);
-        window.setTimeout(function () {
-          if (next) goNext();
-          else goPrev();
-        }, 175);
+        const startExit = function () {
+          gestureRef.current = { busy: true };
+          const video = videoRef.current;
+          if (video) {
+            try {
+              video.pause();
+            } catch (err) {}
+          }
+          setSlideStyle(targetX, targetY, true, 1);
+          window.setTimeout(function () {
+            if (next) goNext();
+            else goPrev();
+          }, 175);
+        };
+        if (!gesture.peekReady && gesture.peekPromise) {
+          gesture.busy = true;
+          gestureRef.current = gesture;
+          gesture.peekPromise.then(
+            function () {
+              window.setTimeout(startExit, 16);
+            },
+            function () {
+              window.setTimeout(startExit, 16);
+            }
+          );
+        } else {
+          startExit();
+        }
       },
       [
         goNext,
@@ -1441,6 +1708,8 @@
         galleryIndex,
         galleries.length,
         setSlideStyle,
+        clearPeekSoon,
+        preparePeek,
       ]
     );
 
@@ -1542,34 +1811,47 @@
         let cancelled = false;
         const constrained = isConstrainedViewport();
         const currentItem = items[itemIndex] || null;
-        if (constrained && currentItem && currentItem.type === "video") {
-          // Keep phone CPU/network/memory entirely free while a video is playing.
-          imageCacheRef.current.clear();
-          return undefined;
+        const currentIsVideo = !!(constrained && currentItem && currentItem.type === "video");
+        const imageCacheLimit = constrained ? (currentIsVideo ? 8 : 3) : 200;
+        function preloadImage(src, limitOverride) {
+          if (!src || imageCacheRef.current.has(src)) return;
+          const image = new Image();
+          image.decoding = "async";
+          image.src = src;
+          imageCacheRef.current.set(src, image);
+          const limit = limitOverride || imageCacheLimit;
+          while (imageCacheRef.current.size > limit) {
+            const oldestKey = imageCacheRef.current.keys().next().value;
+            imageCacheRef.current.delete(oldestKey);
+          }
         }
-        const imageCacheLimit = constrained ? 3 : 200;
         function preloadItem(item, allowImages, allowVideos) {
           if (!item) return;
           if (item.type === "image") {
             if (!allowImages) return;
-            if (imageCacheRef.current.has(item.src)) return;
-            const image = new Image();
-            image.decoding = "async";
-            image.src = item.src;
-            imageCacheRef.current.set(item.src, image);
-            while (imageCacheRef.current.size > imageCacheLimit) {
-              const oldestKey = imageCacheRef.current.keys().next().value;
-              imageCacheRef.current.delete(oldestKey);
-            }
+            preloadImage(item.src);
           } else if (item.type === "video" && item.external) {
             if (!allowVideos) return;
             prefetchVideo(item.src);
           }
         }
-        for (let i = itemIndex + 1; i < Math.min(items.length, itemIndex + 4); i++) {
-          // On phones: preload nearby images but never download upcoming videos in the background;
-          // concurrent blob downloads caused playback stutter and memory pressure on mobile.
-          preloadItem(items[i], true, !constrained);
+        function preloadPeekImage(item) {
+          if (!item) return;
+          const src = item.type === "image" ? item.thumb || item.src : item.poster;
+          if (src) preloadImage(src, Math.max(imageCacheLimit, 8));
+        }
+        if (currentIsVideo) {
+          // While a phone video plays, only cache tiny peek previews for neighbors.
+          imageCacheRef.current.clear();
+          if (itemIndex > 0) preloadPeekImage(items[itemIndex - 1]);
+          for (let i = itemIndex + 1; i < Math.min(items.length, itemIndex + 4); i++) {
+            preloadPeekImage(items[i]);
+          }
+        } else {
+          for (let i = itemIndex + 1; i < Math.min(items.length, itemIndex + 4); i++) {
+            preloadItem(items[i], true, false);
+          }
+          if (constrained && itemIndex > 0) preloadPeekImage(items[itemIndex - 1]);
         }
         const timer = setTimeout(async function () {
           const end = Math.min(galleries.length, galleryIndex + 1 + preloadCount);
@@ -1585,7 +1867,7 @@
                 if (cancelled) return;
                 for (const item of media.items) {
                   if (cancelled) return;
-                  preloadItem(item, !constrained, !constrained);
+                  preloadItem(item, !constrained, false);
                 }
               } catch (err) {
                 // Prefetch failures are harmless; the media will load when navigated to.
@@ -1609,6 +1891,8 @@
     React.useEffect(
       function () {
         let cancelled = false;
+        let controller = null;
+        let session = null;
         setVideoLoading(false);
         setVideoError(null);
         setNeedsPlayClick(false);
@@ -1622,40 +1906,97 @@
           if (isConstrainedViewport()) clearVideoBlobCache();
           return function () {};
         }
-        // External placeholder videos (v.redd.it etc.) are fetched as a blob because Stash's CSP
-        // only allows blob:/self media sources. v.redd.it allows cross-origin fetches.
-        activeBlobSrcRef.current = media.src;
-        const cachedUrl = videoBlobCacheRef.current.get(media.src);
-        if (cachedUrl) {
-          // Refresh LRU position so prefetching doesn't evict what is playing right now.
-          videoBlobCacheRef.current.delete(media.src);
-          videoBlobCacheRef.current.set(media.src, cachedUrl);
-          setExternalVideoSrc({ key: media.src, url: cachedUrl });
-          return function () {};
-        }
+        // External placeholder videos: fetch the bytes, then either remux into MediaSource
+        // (MP4Box) to avoid Firefox Android's Blob-URL IPC stutter, or fall back to a Blob URL.
         setVideoLoading(true);
-        requestVideoBlob(media.src, true)
-          .then(function (url) {
-            if (cancelled) return;
-            setExternalVideoSrc({ key: media.src, url: url });
+        controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        session = { key: media.src, url: null, cancelled: false };
+        videoSessionRef.current = session;
+        fetch(media.src, controller ? { signal: controller.signal } : undefined)
+          .then(function (response) {
+            if (!response.ok) throw new Error("HTTP " + response.status);
+            return response.arrayBuffer();
+          })
+          .then(function (buffer) {
+            if (cancelled || session.cancelled) return;
+            const hasMse =
+              typeof window.MediaSource !== "undefined" &&
+              (window.MP4Box || (typeof MP4Box !== "undefined" ? MP4Box : null));
+            if (hasMse) {
+              try {
+                const mediaSource = new window.MediaSource();
+                const url = URL.createObjectURL(mediaSource);
+                session.mediaSource = mediaSource;
+                session.url = url;
+                mediaSource.addEventListener(
+                  "sourceopen",
+                  function () {
+                    if (session.cancelled) return;
+                    startMsePlayback(
+                      session,
+                      buffer,
+                      function () {
+                        if (!session.cancelled) setVideoLoading(false);
+                      },
+                      function (message) {
+                        if (session.cancelled) return;
+                        setVideoError(message);
+                        setVideoLoading(false);
+                      }
+                    );
+                  },
+                  { once: true }
+                );
+                setExternalVideoSrc({ key: media.src, url: url });
+                return;
+              } catch (err) {
+                if (session.url) {
+                  try {
+                    URL.revokeObjectURL(session.url);
+                  } catch (e) {}
+                  session.url = null;
+                }
+              }
+            }
+            const blobUrl = URL.createObjectURL(new Blob([buffer], { type: "video/mp4" }));
+            session.url = blobUrl;
+            setExternalVideoSrc({ key: media.src, url: blobUrl });
             setVideoLoading(false);
           })
           .catch(function (err) {
-            if (cancelled) return;
+            if (cancelled || session.cancelled) return;
+            if (err && err.name === "AbortError") return;
             setVideoError(errorMessage(err));
             setVideoLoading(false);
           });
         return function () {
           cancelled = true;
+          session.cancelled = true;
+          if (controller) {
+            try {
+              controller.abort();
+            } catch (err) {}
+          }
+          if (session.mp4) {
+            try {
+              session.mp4.stop();
+            } catch (err) {}
+          }
+          if (session.url) {
+            try {
+              URL.revokeObjectURL(session.url);
+            } catch (err) {}
+          }
+          if (videoSessionRef.current === session) videoSessionRef.current = null;
         };
       },
-      [media, itemIndex, galleryIndex, requestVideoBlob, clearVideoBlobCache]
+      [media, itemIndex, galleryIndex, clearVideoBlobCache]
     );
 
     React.useEffect(
       function () {
         const video = videoRef.current;
-        if (!media || media.type !== "video" || !video || !videoSrc) return;
+        if (!media || media.type !== "video" || !video || !videoSrc || videoLoading) return;
         video.loop = true;
         video.setAttribute("loop", "");
         video.playsInline = true;
@@ -1673,7 +2014,7 @@
           });
         }
       },
-      [media, videoSrc, itemIndex, galleryIndex]
+      [media, videoSrc, videoLoading, itemIndex, galleryIndex]
     );
 
     React.useEffect(
@@ -1835,7 +2176,7 @@
                     ? "Add/remove Favorite tag (R)"
                     : "Toggle Favorite tag on this gallery now; copied to media when downloaded (R)",
               },
-              favorite ? "★ Fav" : "☆ Fav"
+              favorite ? "Fav*" : "Fav"
             ),
             h(
               Button,
@@ -1904,7 +2245,7 @@
               {
                 className: "gallery-mixed-player-preload",
                 title:
-                  "Number of upcoming galleries to preload (0 = off). Images are preloaded and external placeholder videos are cached.",
+                  "Number of upcoming galleries to preload (0 = off).",
               },
               "Preload ",
               h("input", {
@@ -1952,6 +2293,7 @@
       error && h("div", { className: "gallery-mixed-player-error" }, error),
       actionError && h("div", { className: "gallery-mixed-player-error" }, actionError),
       loading &&
+        !media &&
         h(
           "div",
           { className: "gallery-mixed-player-center" },
@@ -1967,8 +2309,7 @@
           h("div", null, galleries.length ? "Finished all galleries." : "No galleries found."),
           h(Button, { variant: "primary", onClick: restart, className: "mt-2" }, "Restart")
         ),
-      !loading &&
-        !finished &&
+      !finished &&
         media &&
         h(
           "div",
@@ -1979,6 +2320,26 @@
             onTouchEnd: onStageTouchEnd,
             onTouchCancel: onStageTouchCancel,
           },
+          peek &&
+            h(
+              "div",
+              { className: "gallery-mixed-player-slide gallery-mixed-player-peek", "aria-hidden": "true" },
+              peek.item.type === "image"
+                ? h("img", {
+                    src: peek.item.thumb || peek.item.src,
+                    alt: "",
+                    className: "gallery-mixed-player-media",
+                    draggable: false,
+                  })
+                : peek.item.poster
+                  ? h("img", {
+                      src: peek.item.poster,
+                      alt: "",
+                      className: "gallery-mixed-player-media",
+                      draggable: false,
+                    })
+                  : h("div", { className: "gallery-mixed-player-peek-fallback" }, peek.item.title || "")
+            ),
           h(
             "div",
             {
@@ -2077,7 +2438,13 @@
             videoLoading &&
               h("div", { className: "gallery-mixed-player-loading-overlay" }, h(Spinner, { animation: "border" })),
             h("div", { className: "gallery-mixed-player-caption" }, media.title)
-          )
+          ),
+          loading &&
+            h(
+              "div",
+              { className: "gallery-mixed-player-loading-overlay gallery-mixed-player-loading-subtle" },
+              h(Spinner, { animation: "border" })
+            )
         )
     );
   }

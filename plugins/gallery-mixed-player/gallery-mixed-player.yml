@@ -1,6 +1,6 @@
 name: Gallery Mixed Player
 description: Fullscreen slideshow/player that goes through all galleries, including linked video scenes.
-version: 1.14.3
+version: 1.15.0
 url: https://github.com/
 
 ui:
@@ -11,6 +11,7 @@ ui:
       - "https://*.redgifs.com"
       - "https://redgifs.com"
   javascript:
+    - mp4box.all.iife.js
     - gallery-mixed-player.js
   css:
     - gallery-mixed-player.css
