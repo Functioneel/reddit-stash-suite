@@ -38,7 +38,7 @@
     }
     const mp4 = mp4boxLib.createFile();
     const tracks = {};
-    const WARM_LOOPS = 1;
+    const WARM_LOOPS = 2;
     const KEEP_BEHIND_LOOPS = 6;
     const AHEAD_LOOPS = 2;
     let tracksExpected = 0;
@@ -685,6 +685,8 @@
     const slideRef = React.useRef(null);
     const gestureRef = React.useRef(null);
     const videoSessionRef = React.useRef(null);
+    const videoBufferCacheRef = React.useRef(new Map());
+    const videoPrefetchJobsRef = React.useRef(new Map());
     const peekTokenRef = React.useRef(0);
     const peekClearTimerRef = React.useRef(null);
     const climaxRef = React.useRef({
@@ -847,6 +849,73 @@
       activeBlobSrcRef.current = null;
     }, []);
 
+    const cacheVideoBuffer = React.useCallback(function (src, buffer) {
+      const cache = videoBufferCacheRef.current;
+      cache.delete(src);
+      cache.set(src, buffer);
+      const limit = isConstrainedViewport() ? 2 : 3;
+      while (cache.size > limit) {
+        const oldest = cache.keys().next().value;
+        if (oldest === src) break;
+        cache.delete(oldest);
+      }
+    }, []);
+
+    const prefetchExternalVideo = React.useCallback(
+      function (item) {
+        if (!item || item.type !== "video" || !item.external || !item.src) return;
+        const src = item.src;
+        if (videoPrefetchJobsRef.current.has(src)) return;
+        if (!isGeckoBrowser() && videoBufferCacheRef.current.has(src)) return;
+        const job = { controller: null };
+        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        job.controller = controller;
+        let promise;
+        if (isGeckoBrowser()) {
+          // Warm the browser HTTP cache with the same-origin stream.
+          const proxyUrl = "/gmp-proxy?url=" + encodeURIComponent(src);
+          promise = fetch(proxyUrl, { cache: "force-cache" })
+            .then(function (response) {
+              if (!response.ok) throw new Error("HTTP " + response.status);
+              return response.arrayBuffer();
+            })
+            .then(function () {})
+            .catch(function () {});
+        } else {
+          promise = fetch(src, controller ? { signal: controller.signal } : undefined)
+            .then(function (response) {
+              if (!response.ok) throw new Error("HTTP " + response.status);
+              return response.arrayBuffer();
+            })
+            .then(function (buffer) {
+              if (buffer && buffer.byteLength > 0 && buffer.byteLength <= 20 * 1024 * 1024) {
+                cacheVideoBuffer(src, buffer);
+              }
+            })
+            .catch(function () {});
+        }
+        job.promise = promise.finally(function () {
+          const current = videoPrefetchJobsRef.current.get(src);
+          if (current === job) videoPrefetchJobsRef.current.delete(src);
+        });
+        videoPrefetchJobsRef.current.set(src, job);
+        return job.promise;
+      },
+      [cacheVideoBuffer]
+    );
+
+    const abortVideoPrefetch = React.useCallback(function (src) {
+      if (!src) return;
+      const job = videoPrefetchJobsRef.current.get(src);
+      if (!job) return;
+      videoPrefetchJobsRef.current.delete(src);
+      if (job.controller) {
+        try {
+          job.controller.abort();
+        } catch (err) {}
+      }
+    }, []);
+
     const loadGalleryMediaCached = React.useCallback(function (galleryId, consume) {
       const key = String(galleryId);
       const cache = galleryMediaCacheRef.current;
@@ -980,6 +1049,15 @@
           }
           videoBlobCacheRef.current.clear();
           activeBlobSrcRef.current = null;
+          for (const job of videoPrefetchJobsRef.current.values()) {
+            if (job && job.controller) {
+              try {
+                job.controller.abort();
+              } catch (err) {}
+            }
+          }
+          videoPrefetchJobsRef.current.clear();
+          videoBufferCacheRef.current.clear();
           imageCacheRef.current.clear();
           galleryMediaCacheRef.current.clear();
         };
@@ -1945,9 +2023,11 @@
         if (!galleries.length || !preloadCount) return undefined;
         let cancelled = false;
         const constrained = isConstrainedViewport();
+        const gecko = isGeckoBrowser();
         const currentItem = items[itemIndex] || null;
-        const currentIsVideo = !!(constrained && currentItem && currentItem.type === "video");
-        const imageCacheLimit = constrained ? (currentIsVideo ? 8 : 3) : 200;
+        const currentIsVideo = !!(currentItem && currentItem.type === "video");
+        const imageCacheLimit = constrained ? 12 : 200;
+        const videoCandidates = [];
         function preloadImage(src, limitOverride) {
           if (!src || imageCacheRef.current.has(src)) return;
           const image = new Image();
@@ -1960,34 +2040,31 @@
             imageCacheRef.current.delete(oldestKey);
           }
         }
-        function preloadItem(item, allowImages, allowVideos) {
+        function preloadItem(item, thumbnailsOnly) {
           if (!item) return;
           if (item.type === "image") {
-            if (!allowImages) return;
-            preloadImage(item.src);
+            const src = thumbnailsOnly ? item.thumb || item.src : item.src;
+            if (src) preloadImage(src);
           } else if (item.type === "video" && item.external) {
-            if (!allowVideos) return;
-            prefetchVideo(item.src);
+            videoCandidates.push(item);
           }
         }
         function preloadPeekImage(item) {
           if (!item) return;
           const src = item.type === "image" ? item.thumb || item.src : item.poster;
-          if (src) preloadImage(src, Math.max(imageCacheLimit, 8));
+          if (src) preloadImage(src, Math.max(imageCacheLimit, 12));
         }
-        if (currentIsVideo) {
-          // While a phone video plays, only cache tiny peek previews for neighbors.
-          imageCacheRef.current.clear();
+        if (constrained) {
           if (itemIndex > 0) preloadPeekImage(items[itemIndex - 1]);
           for (let i = itemIndex + 1; i < Math.min(items.length, itemIndex + 4); i++) {
             preloadPeekImage(items[i]);
           }
-        } else {
-          for (let i = itemIndex + 1; i < Math.min(items.length, itemIndex + 4); i++) {
-            preloadItem(items[i], true, false);
-          }
-          if (constrained && itemIndex > 0) preloadPeekImage(items[itemIndex - 1]);
         }
+        for (let i = itemIndex + 1; i < Math.min(items.length, itemIndex + 4); i++) {
+          // On phones while a video plays, only preload lightweight thumbnails.
+          preloadItem(items[i], constrained && currentIsVideo);
+        }
+        const prefetchDelay = constrained ? (currentIsVideo ? (gecko ? 2000 : 800) : 200) : 150;
         const timer = setTimeout(async function () {
           const end = Math.min(galleries.length, galleryIndex + 1 + preloadCount);
           const targets = [];
@@ -2002,7 +2079,8 @@
                 if (cancelled) return;
                 for (const item of media.items) {
                   if (cancelled) return;
-                  preloadItem(item, !constrained, false);
+                  // Mobile upcoming galleries: cache thumbnails/posters, not full-size images.
+                  preloadItem(item, constrained);
                 }
               } catch (err) {
                 // Prefetch failures are harmless; the media will load when navigated to.
@@ -2014,13 +2092,36 @@
               return worker();
             })
           );
-        }, constrained ? 350 : 50);
+          if (cancelled) return;
+          const maxVideos = constrained
+            ? Math.max(1, Math.min(2, preloadCount))
+            : Math.max(1, Math.min(3, preloadCount + 1));
+          const seen = new Set();
+          let queued = 0;
+          for (const item of videoCandidates) {
+            if (cancelled || queued >= maxVideos) break;
+            if (!item || !item.src || seen.has(item.src)) continue;
+            seen.add(item.src);
+            await prefetchExternalVideo(item);
+            if (cancelled) return;
+            queued++;
+          }
+        }, prefetchDelay);
         return function () {
           cancelled = true;
           clearTimeout(timer);
         };
       },
-      [galleries, galleryIndex, itemIndex, items, preloadCount, prefetchVideo, loadGalleryMediaCached]
+      [
+        galleries,
+        galleryIndex,
+        itemIndex,
+        items,
+        preloadCount,
+        prefetchVideo,
+        prefetchExternalVideo,
+        loadGalleryMediaCached,
+      ]
     );
 
     React.useEffect(
@@ -2063,11 +2164,35 @@
           setVideoError(null);
           setVideoLoading(true);
           controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-          fetch(mediaSrc, controller ? { signal: controller.signal } : undefined)
-            .then(function (response) {
-              if (!response.ok) throw new Error("HTTP " + response.status);
-              return response.arrayBuffer();
-            })
+          const cachedBuffer = videoBufferCacheRef.current.get(mediaSrc);
+          if (cachedBuffer) videoBufferCacheRef.current.delete(mediaSrc);
+          const prefetchJob = videoPrefetchJobsRef.current.get(mediaSrc);
+          let bufferPromise;
+          if (cachedBuffer) {
+            bufferPromise = Promise.resolve(cachedBuffer);
+          } else if (prefetchJob && prefetchJob.promise) {
+            bufferPromise = prefetchJob.promise.then(function () {
+              const ready = videoBufferCacheRef.current.get(mediaSrc);
+              if (ready) {
+                videoBufferCacheRef.current.delete(mediaSrc);
+                return ready;
+              }
+              return fetch(mediaSrc, controller ? { signal: controller.signal } : undefined).then(
+                function (response) {
+                  if (!response.ok) throw new Error("HTTP " + response.status);
+                  return response.arrayBuffer();
+                }
+              );
+            });
+          } else {
+            bufferPromise = fetch(mediaSrc, controller ? { signal: controller.signal } : undefined).then(
+              function (response) {
+                if (!response.ok) throw new Error("HTTP " + response.status);
+                return response.arrayBuffer();
+              }
+            );
+          }
+          bufferPromise
             .then(function (buffer) {
               if (cancelled || session.cancelled) return;
               const hasMse =
@@ -2133,9 +2258,10 @@
           const proxyUrl = "/gmp-proxy?url=" + encodeURIComponent(mediaSrc);
           session.proxy = true;
           session.url = proxyUrl;
+          session.readyEvent = false;
           session.fallback = startFetchMse;
           setExternalVideoSrc({ key: mediaSrc, url: proxyUrl });
-          setVideoLoading(false);
+          setVideoLoading(true);
         } else {
           startFetchMse();
         }
@@ -2166,6 +2292,39 @@
         };
       },
       [media, itemIndex, galleryIndex, clearVideoBlobCache]
+    );
+
+    // Gecko proxy streams: wait briefly for a forward buffer before starting playback,
+    // avoiding the initial stutter right after transitioning to the following video.
+    React.useEffect(
+      function () {
+        const video = videoRef.current;
+        const activeSession = videoSessionRef.current;
+        if (!video || !videoSrc || !activeSession || !activeSession.proxy || activeSession.readyEvent) {
+          return undefined;
+        }
+        let finished = false;
+        const finish = function () {
+          if (finished || activeSession.cancelled) return;
+          finished = true;
+          activeSession.readyEvent = true;
+          setVideoLoading(false);
+        };
+        const onCanPlay = function () {
+          finish();
+        };
+        video.addEventListener("canplay", onCanPlay);
+        const poll = setInterval(function () {
+          if (video.readyState >= 3) finish();
+        }, 80);
+        const timeout = setTimeout(finish, 1800);
+        return function () {
+          video.removeEventListener("canplay", onCanPlay);
+          clearInterval(poll);
+          clearTimeout(timeout);
+        };
+      },
+      [videoSrc]
     );
 
     React.useEffect(
