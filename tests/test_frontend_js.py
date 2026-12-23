@@ -147,6 +147,10 @@ def test_gallery_mixed_player_mobile_navigation_guards_present():
     assert "Blink phones: buffer the next external clip through /gmp-proxy" in text
     assert "const mobileProxy = constrained && !isGeckoBrowser();" in text
     assert "const candidate = prewarmRef.current;" in text
+    # Active-slot ref callback uses the live ref: switching slot 1->0 used to let the old
+    # slot's ref detach clear videoRef, leaving the new video paused until refresh.
+    assert "if (index === activeSlotRef.current) {" in text
+    assert "leaving the new MSE video with no play() caller until refresh." in text
     assert "const preloadMediaVideo = React.useCallback(" in text
     assert "const disposeVideoPreloader = React.useCallback(" in text
     assert "videoPreloadersRef.current" in text

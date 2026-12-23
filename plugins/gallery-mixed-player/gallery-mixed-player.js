@@ -190,6 +190,7 @@
       onError("Video element unavailable");
       return;
     }
+    debugEvent("mse-open", { bytes: buffer && buffer.byteLength });
     const mp4 = mp4boxLib.createFile();
     const tracks = {};
     const WARM_LOOPS = 1;
@@ -460,27 +461,41 @@
         } catch (err) {}
       }
       if (!tracksExpected) {
+        debugEvent("mse-no-tracks", { duration: clipDuration });
         onError("No supported video/audio tracks for MSE");
         return;
       }
+      debugEvent("mse-ready", {
+        duration: clipDuration,
+        expected: tracksExpected,
+        tracks: Object.keys(tracks).length,
+      });
       const initSegs = mp4.initializeSegmentation("per-track");
       for (const seg of initSegs) {
         if (tracks[seg.id]) tracks[seg.id].init = seg.buffer;
       }
+      debugEvent("mse-init", { segments: initSegs.length });
       mp4.start();
+      debugEvent("mse-parse-start");
     };
 
     mp4.onSegment = function (id, user, segmentBuffer, sampleNum, isLast) {
       if (session.cancelled) return;
       const info = tracks[id];
       if (!info) return;
+      if (!info.firstSegmentLogged) {
+        info.firstSegmentLogged = true;
+        debugEvent("mse-segment", { id: id, bytes: segmentBuffer && segmentBuffer.byteLength });
+      }
       info.base.push(segmentBuffer);
       if (isLast) {
         tracksDone++;
+        debugEvent("mse-seg-last", { id: id, done: tracksDone, expected: tracksExpected });
         if (tracksDone >= tracksExpected) beginLoops();
       }
     };
     mp4.onError = function (err) {
+      debugEvent("mse-error", { error: String(err) });
       onError("MP4 parse error: " + err);
     };
 
@@ -490,6 +505,7 @@
       mp4.flush();
       session.buffer = null;
     } catch (err) {
+      debugEvent("mse-open-error", { error: errorMessage(err) });
       onError("MP4 open failed: " + errorMessage(err));
     }
   }
@@ -2986,6 +3002,7 @@
 
         function startProxyFallback() {
           if (!session || cancelled || session.cancelled || session.proxy) return;
+          debugEvent("proxy-fallback", { key: mediaSrc });
           session.fallbackUsed = true;
           session.proxy = true;
           session.seamless = false;
@@ -3078,6 +3095,11 @@
           bufferPromise
             .then(function (buffer) {
               if (cancelled || session.cancelled) return;
+              debugEvent("mse-buffer", {
+                bytes: buffer && buffer.byteLength,
+                cached: !!cachedBuffer,
+                fromPrefetch: !!prefetchJob,
+              });
               if (typeof window.MediaSource === "undefined" || !session.video) {
                 playBufferAsBlob(buffer);
                 return;
@@ -3122,6 +3144,10 @@
             })
             .catch(function (err) {
               if (cancelled || session.cancelled) return;
+              debugEvent("mse-fetch-error", {
+                name: err && err.name,
+                message: errorMessage(err),
+              });
               if (err && err.name === "AbortError") return;
               startProxyFallback();
               if (session.proxy) return;
@@ -3184,6 +3210,7 @@
           slotSessionsRef.current[slot] = session;
           videoSessionRef.current = session;
           session.fallback = startProxyFallback;
+          debugEvent("session-new", { key: mediaSrc, slot: slot });
           if (useNativeProxy) {
             // Phones: Range-stream through same-origin /gmp-proxy for instant first frames and no
             // main-thread MP4Box parsing / full-file memory copies during navigation.
@@ -3202,6 +3229,7 @@
             } catch (err) {}
           }
           if (ownedSession) {
+            debugEvent("session-dispose", { key: ownedSession.key, slot: ownedSession.slot });
             disposeVideoSession(ownedSession);
             if (videoSessionRef.current === ownedSession) videoSessionRef.current = null;
           }
@@ -3450,7 +3478,11 @@
     React.useEffect(
       function () {
         const video = videoRef.current;
-        if (!media || media.type !== "video" || !video || !videoSrc || videoLoading) return;
+        if (!media || media.type !== "video" || !video || !videoSrc || videoLoading) {
+          if (!video && videoSrc) debugEvent("play-no-video", { key: media && media.key });
+          return;
+        }
+        debugEvent("play-call", { key: media.key, external: !!media.external });
         const seamless = !!(
           media.external &&
           videoSessionRef.current &&
@@ -4234,7 +4266,11 @@
                           key: "video-slot-" + index,
                           ref: function (element) {
                             slotElsRef.current[index] = element;
-                            if (index === activeSlot) {
+                            // Use the live active-slot ref, not the render closure: when slot
+                            // switches 1->0, the old slot-1 ref detach callback runs after the
+                            // new slot-0 attach and used to clear videoRef.current to null,
+                            // leaving the new MSE video with no play() caller until refresh.
+                            if (index === activeSlotRef.current) {
                               videoRef.current = element || null;
                             }
                           },
