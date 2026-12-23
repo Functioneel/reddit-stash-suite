@@ -28,14 +28,18 @@ def _is_marked(stash, files, keep_ocount):
         try:
             if stash.get_o_counter("scene", scene_id) >= keep_ocount:
                 return True
-        except StashError:
+        except StashError as exc:
+            if "not found" in str(exc).lower():
+                continue
             # If Stash cannot answer, keep the post rather than deleting marked content.
             return True
     for image_id in image_ids:
         try:
             if stash.get_o_counter("image", image_id) >= keep_ocount:
                 return True
-        except StashError:
+        except StashError as exc:
+            if "not found" in str(exc).lower():
+                continue
             return True
     return False
 

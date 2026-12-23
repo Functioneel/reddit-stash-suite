@@ -1,10 +1,15 @@
 from collections import defaultdict
 
 from app.commands.download_post import post_photographer
+from app.commands.import_reddit import media_kind
 from app.commands.placeholders import placeholder_scene_ids, update_gallery_scenes_after_download
 from app.database.database import SessionLocal
 from app.database.models import DownloadedFile, RedditSource
-from app.stash.client import StashClient
+from app.stash.client import StashClient, StashError
+
+
+def _is_not_found(error):
+    return "not found" in str(error).lower()
 
 
 def performer_map(db):
@@ -54,6 +59,20 @@ def run(config):
                 continue
 
             title = post.title or post.reddit_id
+            # Drop stale image references left behind by externally deleted/partially pruned media.
+            for file in files:
+                if (
+                    file.image_id is not None
+                    and media_kind(file.path) == "image"
+                    and str(file.image_id) not in valid_image_ids
+                ):
+                    print(f"Image {file.image_id} no longer exists in Stash, re-import next sync: {file.path}")
+                    file.image_id = None
+                    file.gallery_id = None
+                    file.stash_imported = False
+                    file.performer_linked = False
+                    if not dry_run:
+                        db.commit()
             image_ids = sorted({str(f.image_id) for f in files if f.image_id is not None} & valid_image_ids)
             scene_ids = sorted({str(f.scene_id) for f in files if f.scene_id is not None})
             if not image_ids and not scene_ids:
@@ -119,20 +138,39 @@ def run(config):
             )
             if favorite_tag and gallery_id and not dry_run:
                 for file in files:
-                    if file.image_id is not None:
-                        stash.add_tag("image", file.image_id, favorite_tag["id"])
-                    if file.scene_id is not None:
-                        stash.add_tag("scene", file.scene_id, favorite_tag["id"])
+                    try:
+                        if file.image_id is not None:
+                            stash.add_tag("image", file.image_id, favorite_tag["id"])
+                        if file.scene_id is not None:
+                            stash.add_tag("scene", file.scene_id, favorite_tag["id"])
+                    except StashError as error:
+                        if _is_not_found(error):
+                            file.image_id = None
+                            file.stash_imported = False
+                            file.performer_linked = False
+                            db.commit()
+                        print(f"Could not apply Favorite tag to {file.path}: {error}")
 
             photographer = post_photographer(post)
             if photographer and gallery_id and not dry_run:
                 if (gallery or {}).get("photographer") != photographer:
-                    stash.update_gallery_photographer(gallery_id, photographer)
-                    gallery_map.setdefault(post.url, {}).setdefault("photographer", photographer)
-                    gallery_map[post.url]["photographer"] = photographer
+                    try:
+                        stash.update_gallery_photographer(gallery_id, photographer)
+                        gallery_map.setdefault(post.url, {}).setdefault("photographer", photographer)
+                        gallery_map[post.url]["photographer"] = photographer
+                    except StashError as error:
+                        print(f"Could not set photographer of gallery {gallery_id}: {error}")
                 for file in files:
                     if file.image_id is not None:
-                        stash.update_image_photographer(str(file.image_id), photographer)
+                        try:
+                            stash.update_image_photographer(str(file.image_id), photographer)
+                        except StashError as error:
+                            if _is_not_found(error):
+                                file.image_id = None
+                                file.stash_imported = False
+                                file.performer_linked = False
+                                db.commit()
+                            print(f"Could not set photographer of image {file.image_id}: {error}")
 
             if gallery_id and not dry_run:
                 for file in files:

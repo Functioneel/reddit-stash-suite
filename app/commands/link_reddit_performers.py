@@ -46,6 +46,16 @@ def run(config):
             try:
                 result = stash.add_performer(stash_kind, object_id, performer_id)
             except StashError as error:
+                if "not found" in str(error).lower():
+                    # Deleted in Stash: import again on the next sync.
+                    print(f"{stash_kind} {object_id} no longer exists in Stash: {file.path}")
+                    file.scene_id = None
+                    file.image_id = None
+                    file.stash_imported = False
+                    file.performer_linked = False
+                    stale += 1
+                    db.commit()
+                    continue
                 # Transient (network, Stash busy): keep the file as is and retry next sync.
                 errors += 1
                 print(f"Could not link {stash_kind} {object_id}: {error}")
