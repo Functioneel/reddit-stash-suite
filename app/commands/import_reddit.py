@@ -21,8 +21,8 @@ def media_kind(path):
     return None
 
 
-def wait_for_paths(map_loader, expected_paths, label, attempts=6, interval=5):
-    """Stash may still be processing files after the scan job ends; retry a few times."""
+def wait_for_paths(map_loader, expected_paths, label, attempts=10, interval=0.5):
+    """Stash may still be processing files after the scan job ends; retry with short backoff."""
     object_map = {}
     for attempt in range(1, attempts + 1):
         object_map = map_loader()
@@ -31,7 +31,7 @@ def wait_for_paths(map_loader, expected_paths, label, attempts=6, interval=5):
         if found == len(expected_paths):
             break
         if attempt < attempts:
-            time.sleep(interval)
+            time.sleep(min(4.0, interval * attempt))
     return object_map
 
 

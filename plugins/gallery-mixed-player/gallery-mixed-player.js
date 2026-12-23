@@ -392,6 +392,7 @@
       httpUrl: null,
       sceneId: null,
       timer: null,
+      pendingO: null,
       startedSession: false,
       stopRequested: false,
       hasWebUi: false,
@@ -486,8 +487,9 @@
           }
           climax.ws = ws;
           ws.addEventListener("open", function () {
-            if (!climax.startedSession && !climax.stopRequested) {
+            if (!climax.stopRequested) {
               // One Climax session starts when Gallery Player opens and runs until an O is logged.
+              // Re-send on reconnects: Climax's start_session is idempotent and never stops a session.
               climax.startedSession = true;
               try {
                 ws.send(JSON.stringify({ type: "start_session" }));
@@ -499,11 +501,25 @@
             try {
               const msg = JSON.parse(event.data);
               if (msg.type === "hello") climax.hasWebUi = !!msg.web_ui;
+              if (msg.type === "o_ack" && climax.pendingO) {
+                const pending = climax.pendingO;
+                climax.pendingO = null;
+                pending.finish(true);
+              } else if (msg.type === "error" && climax.pendingO) {
+                const pending = climax.pendingO;
+                climax.pendingO = null;
+                pending.finish(false);
+              }
             } catch (err) {}
           });
           ws.addEventListener("close", function () {
             if (climax.ws === ws) climax.ws = null;
-            if (!closed) reconnectTimer = setTimeout(connect, 5000);
+            if (climax.pendingO) {
+              const pending = climax.pendingO;
+              climax.pendingO = null;
+              pending.finish(false);
+            }
+            if (!closed) reconnectTimer = setTimeout(connect, 2000);
           });
           ws.addEventListener("error", function () {});
         }
@@ -531,6 +547,11 @@
           closed = true;
           if (reconnectTimer) clearTimeout(reconnectTimer);
           const climax = climaxRef.current;
+          if (climax.pendingO) {
+            const pending = climax.pendingO;
+            climax.pendingO = null;
+            pending.finish(false);
+          }
           if (climax.ws) {
             try {
               climax.ws.close();
@@ -580,12 +601,38 @@
       [stopClimaxSession]
     );
     const videoBlobCacheRef = React.useRef(new Map());
-    const videoPrefetchRef = React.useRef(new Map());
+    const videoJobsRef = React.useRef(new Map());
+    const videoQueueRef = React.useRef([]);
+    const videoActiveRef = React.useRef(0);
+    const videoDisposedRef = React.useRef(false);
+    const imageCacheRef = React.useRef(new Map());
+    const galleryMediaCacheRef = React.useRef(new Map());
     const preloadLimitRef = React.useRef(6);
     preloadLimitRef.current = Math.max(6, preloadCount + 4);
+    const VIDEO_FETCH_CONCURRENCY = 4;
+
+    const loadGalleryMediaCached = React.useCallback(function (galleryId, consume) {
+      const key = String(galleryId);
+      const cache = galleryMediaCacheRef.current;
+      let promise = cache.get(key);
+      if (!promise) {
+        promise = loadGalleryMedia(galleryId).catch(function (err) {
+          if (cache.get(key) === promise) cache.delete(key);
+          throw err;
+        });
+        cache.set(key, promise);
+      }
+      if (consume) cache.delete(key);
+      return promise;
+    }, []);
 
     const cacheBlobUrl = React.useCallback(function (src, url) {
+      if (videoDisposedRef.current) {
+        URL.revokeObjectURL(url);
+        return;
+      }
       const cache = videoBlobCacheRef.current;
+      cache.delete(src);
       cache.set(src, url);
       while (cache.size > preloadLimitRef.current) {
         const oldestKey = cache.keys().next().value;
@@ -596,32 +643,95 @@
       }
     }, []);
 
-    const prefetchVideo = React.useCallback(
-      function (src) {
-        if (!src || videoBlobCacheRef.current.has(src) || videoPrefetchRef.current.has(src)) return;
-        const promise = fetchBlobUrl(src)
-          .then(function (url) {
-            videoPrefetchRef.current.delete(src);
-            cacheBlobUrl(src, url);
-            return url;
-          })
-          .catch(function (err) {
-            videoPrefetchRef.current.delete(src);
-            throw err;
-          });
-        videoPrefetchRef.current.set(src, promise);
+    const pumpVideoQueue = React.useCallback(
+      function () {
+        while (videoActiveRef.current < VIDEO_FETCH_CONCURRENCY && videoQueueRef.current.length) {
+          const job = videoQueueRef.current.shift();
+          if (!job || videoJobsRef.current.get(job.src) !== job) continue;
+          job.started = true;
+          videoActiveRef.current += 1;
+          fetchBlobUrl(job.src)
+            .then(function (url) {
+              if (videoDisposedRef.current) {
+                URL.revokeObjectURL(url);
+                job.reject(new Error("Player closed"));
+                return;
+              }
+              cacheBlobUrl(job.src, url);
+              job.resolve(url);
+            })
+            .catch(function (err) {
+              job.reject(err);
+            })
+            .finally(function () {
+              videoActiveRef.current = Math.max(0, videoActiveRef.current - 1);
+              if (videoJobsRef.current.get(job.src) === job) videoJobsRef.current.delete(job.src);
+              pumpVideoQueue();
+            });
+        }
       },
       [cacheBlobUrl]
     );
 
+    const requestVideoBlob = React.useCallback(
+      function (src, priority) {
+        if (!src) return Promise.reject(new Error("No video URL"));
+        const cached = videoBlobCacheRef.current.get(src);
+        if (cached) return Promise.resolve(cached);
+        let job = videoJobsRef.current.get(src);
+        if (job) {
+          if (priority && !job.started) {
+            const queue = videoQueueRef.current;
+            const at = queue.indexOf(job);
+            if (at > 0) {
+              queue.splice(at, 1);
+              queue.unshift(job);
+            }
+          }
+          return job.promise;
+        }
+        let resolveJob;
+        let rejectJob;
+        const promise = new Promise(function (resolve, reject) {
+          resolveJob = resolve;
+          rejectJob = reject;
+        });
+        job = { src: src, promise: promise, resolve: resolveJob, reject: rejectJob, started: false };
+        videoJobsRef.current.set(src, job);
+        if (priority) videoQueueRef.current.unshift(job);
+        else videoQueueRef.current.push(job);
+        pumpVideoQueue();
+        return promise;
+      },
+      [pumpVideoQueue]
+    );
+
+    const prefetchVideo = React.useCallback(
+      function (src) {
+        if (!src || videoBlobCacheRef.current.has(src) || videoJobsRef.current.has(src)) return;
+        requestVideoBlob(src, false).catch(function () {});
+      },
+      [requestVideoBlob]
+    );
+
     React.useEffect(
       function () {
+        videoDisposedRef.current = false;
         return function () {
-          videoPrefetchRef.current.clear();
+          videoDisposedRef.current = true;
+          videoQueueRef.current = [];
+          for (const job of videoJobsRef.current.values()) {
+            try {
+              job.reject(new Error("Player closed"));
+            } catch (err) {}
+          }
+          videoJobsRef.current.clear();
           for (const url of videoBlobCacheRef.current.values()) {
             URL.revokeObjectURL(url);
           }
           videoBlobCacheRef.current.clear();
+          imageCacheRef.current.clear();
+          galleryMediaCacheRef.current.clear();
         };
       },
       []
@@ -638,7 +748,7 @@
           setFinished(false);
           try {
             if (!gallery) break;
-            const media = await loadGalleryMedia(gallery.id);
+            const media = await loadGalleryMediaCached(gallery.id, true);
             if (token !== loadTokenRef.current) return;
             if (!media.items.length) {
               index += direction;
@@ -667,7 +777,7 @@
         setLoading(false);
         setFinished(true);
       },
-      [galleries]
+      [galleries, loadGalleryMediaCached]
     );
 
     React.useEffect(
@@ -752,9 +862,13 @@
       function () {
         const climax = climaxRef.current;
         let sceneId = null;
+        const forcedState = media && (media.type === "embed" || media.stashType === "image") ? "playing" : undefined;
         if (media) {
           if (media.type === "video" && !media.external && media.stashType === "scene" && media.stashId) {
             sceneId = String(media.stashId);
+          } else if (media.stashType === "image" && media.climaxSceneId) {
+            // Fileless companion scene so Climax can show picture O events in the session timeline.
+            sceneId = String(media.climaxSceneId);
           } else if ((media.type === "video" || media.type === "embed") && media.placeholderSceneId) {
             // Fileless placeholder scene so Climax can track external redgifs clips before download.
             sceneId = String(media.placeholderSceneId);
@@ -762,11 +876,11 @@
         }
         if (sceneId) {
           climax.sceneId = sceneId;
-          sendClimaxHeartbeat(media && media.type === "embed" ? "playing" : undefined);
+          sendClimaxHeartbeat(forcedState);
           if (climax.timer) clearInterval(climax.timer);
           climax.timer = setInterval(function () {
             if (climax.sceneId) {
-              sendClimaxHeartbeat(media && media.type === "embed" ? "playing" : undefined);
+              sendClimaxHeartbeat(forcedState);
             }
           }, 5000);
         } else {
@@ -862,7 +976,7 @@
         (current.status === "queued" || current.status === "running") &&
         tries < 800
       ) {
-        await sleep(1500);
+        await sleep(500);
         tries++;
         current = await runPluginOperation(pluginId, { mode: "download_status", id: current.id });
       }
@@ -880,10 +994,12 @@
         setDownloadMessage("Downloading...");
         const queued = await queuePostDownload(postUrl);
         await waitForDownload(queued.pluginId, queued.job);
-        let refreshed = await loadGalleryMedia(currentGallery.id);
-        for (let attempt = 0; attempt < 3 && !refreshed.items.some((item) => !item.external); attempt++) {
-          await sleep(1000);
-          refreshed = await loadGalleryMedia(currentGallery.id);
+        galleryMediaCacheRef.current.delete(String(currentGallery.id));
+        let refreshed = await loadGalleryMediaCached(currentGallery.id, true);
+        for (let attempt = 0; attempt < 5 && !refreshed.items.some((item) => !item.external); attempt++) {
+          await sleep(600);
+          galleryMediaCacheRef.current.delete(String(currentGallery.id));
+          refreshed = await loadGalleryMediaCached(currentGallery.id, true);
         }
         if (!refreshed.items.some((item) => !item.external)) {
           throw new Error("Download finished but no media appeared in Stash yet");
@@ -891,17 +1007,74 @@
         const targetIndex = matchingLocalItemIndex(placeholderIndex, items, refreshed.items);
         return { refreshed: refreshed, targetIndex: targetIndex };
       },
-      [currentGallery, items, queuePostDownload, waitForDownload]
+      [currentGallery, items, queuePostDownload, waitForDownload, loadGalleryMediaCached]
     );
+
+    const ensureImageCompanion = React.useCallback(async function (item, gallery, allItems) {
+      if (!item || item.stashType !== "image") return null;
+      if (item.climaxSceneId) return { sceneId: String(item.climaxSceneId), scene: null };
+      const imageId = String(item.stashId);
+      const imageList = (allItems || []).filter(function (entry) {
+        return entry.type === "image";
+      });
+      const index = imageList.findIndex(function (entry) {
+        return String(entry.stashId) === imageId;
+      });
+      const baseUrl = String(
+        redditPostUrl(gallery) || ((gallery && gallery.urls && gallery.urls[0]) || "https://www.reddit.com/")
+      ).split("#", 1)[0];
+      const markerUrl = baseUrl + "#stash-image-" + imageId;
+      const title =
+        (gallery && gallery.title ? gallery.title : "Reddit image") +
+        " (image " +
+        (index >= 0 ? index + 1 : 1) +
+        ")";
+      const input = { title: title, urls: [markerUrl] };
+      if (gallery && gallery.id != null) input.gallery_ids = [String(gallery.id)];
+      const created = await graphql(
+        "mutation($input: SceneCreateInput!) { sceneCreate(input: $input) { id } }",
+        { input: input }
+      );
+      const sceneId = String(created.sceneCreate.id);
+      return { sceneId: sceneId, scene: { id: sceneId, title: title, urls: [markerUrl], files: [] } };
+    }, []);
 
     const sendClimaxOEvent = React.useCallback(
       function (sceneId, occurredAt) {
-        if (!sceneId) return false;
-        return sendClimax({
-          type: "o_event",
-          source: "stash",
-          scene_id: String(sceneId),
-          occurred_at: occurredAt || Date.now(),
+        return new Promise(function (resolve) {
+          if (!sceneId) {
+            resolve(false);
+            return;
+          }
+          const climax = climaxRef.current;
+          if (climax.pendingO) {
+            const previous = climax.pendingO;
+            climax.pendingO = null;
+            previous.finish(false);
+          }
+          if (!climax.ws || climax.ws.readyState !== 1) {
+            resolve(false);
+            return;
+          }
+          let settled = false;
+          const finish = function (ok) {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (climax.pendingO && climax.pendingO.finish === finish) climax.pendingO = null;
+            resolve(ok);
+          };
+          const timer = setTimeout(function () {
+            finish(false);
+          }, 2500);
+          climax.pendingO = { finish: finish };
+          const sent = sendClimax({
+            type: "o_event",
+            source: "stash",
+            scene_id: String(sceneId),
+            occurred_at: occurredAt || Date.now(),
+          });
+          if (!sent) finish(false);
         });
       },
       [sendClimax]
@@ -915,11 +1088,33 @@
           setActionError(null);
           try {
             const value = await incrementItemO(media);
-            const climaxSceneId =
-              media.stashType === "scene" ? media.stashId : media.climaxSceneId || null;
-            const sent = !!sendClimaxOEvent(climaxSceneId, Date.now());
-            updateItem(itemIndex, { o_counter: value });
-            if (sent) await sleep(700);
+            let climaxSceneId = media.stashType === "scene" ? media.stashId : media.climaxSceneId || null;
+            let companion = null;
+            if (!climaxSceneId && media.stashType === "image") {
+              try {
+                companion = await ensureImageCompanion(media, currentGallery, items);
+                if (companion) climaxSceneId = companion.sceneId;
+              } catch (err) {}
+            }
+            const climax = climaxRef.current;
+            if (climaxSceneId) {
+              climax.sceneId = String(climaxSceneId);
+              sendClimaxHeartbeat(media.type === "embed" || media.stashType === "image" ? "playing" : undefined);
+            }
+            const sent = await sendClimaxOEvent(climaxSceneId, Date.now());
+            const patch = { o_counter: value };
+            if (companion && companion.sceneId) patch.climaxSceneId = companion.sceneId;
+            updateItem(itemIndex, patch);
+            if (companion && companion.scene) {
+              setCurrentGallery(function (previous) {
+                return previous
+                  ? Object.assign({}, previous, { scenes: (previous.scenes || []).concat([companion.scene]) })
+                  : previous;
+              });
+            }
+            if (climaxSceneId && !sent && climax.url) {
+              setActionError("O saved in Stash, but Climax did not acknowledge the O event (is Climax connected?)");
+            }
             await stopClimaxSession();
           } catch (err) {
             setActionError(errorMessage(err));
@@ -938,17 +1133,39 @@
           const target = refreshed.items[targetIndex];
           if (!target || !target.stashId) throw new Error("Downloaded media not found in gallery");
           const value = await incrementItemO(target);
-          const climaxSceneId =
-            target.stashType === "scene" ? target.stashId : target.climaxSceneId || null;
-          const sent = !!sendClimaxOEvent(climaxSceneId, Date.now());
+          let climaxSceneId = target.stashType === "scene" ? target.stashId : target.climaxSceneId || null;
+          let companion = null;
+          if (!climaxSceneId && target.stashType === "image") {
+            try {
+              companion = await ensureImageCompanion(target, refreshed.gallery, refreshed.items);
+              if (companion) climaxSceneId = companion.sceneId;
+            } catch (err) {}
+          }
+          const climax = climaxRef.current;
+          if (climaxSceneId) {
+            climax.sceneId = String(climaxSceneId);
+            sendClimaxHeartbeat(target.type === "embed" || target.stashType === "image" ? "playing" : undefined);
+          }
+          const sent = await sendClimaxOEvent(climaxSceneId, Date.now());
           const updatedItems = refreshed.items.map(function (item, index) {
-            return index === targetIndex ? Object.assign({}, item, { o_counter: value }) : item;
+            if (index !== targetIndex) return item;
+            const patch = { o_counter: value };
+            if (companion && companion.sceneId) patch.climaxSceneId = companion.sceneId;
+            return Object.assign({}, item, patch);
           });
-          setCurrentGallery(refreshed.gallery);
+          const updatedGallery =
+            companion && companion.scene
+              ? Object.assign({}, refreshed.gallery, {
+                  scenes: (refreshed.gallery.scenes || []).concat([companion.scene]),
+                })
+              : refreshed.gallery;
+          setCurrentGallery(updatedGallery);
           setItems(updatedItems);
           setItemIndex(targetIndex);
           setDownloadMessage("Downloaded and O +1");
-          if (sent) await sleep(700);
+          if (climaxSceneId && !sent && climax.url) {
+            setActionError("O saved in Stash, but Climax did not acknowledge the O event (is Climax connected?)");
+          }
           await stopClimaxSession();
         } catch (err) {
           setActionError(errorMessage(err));
@@ -962,9 +1179,12 @@
         actionBusy,
         downloadBusy,
         currentGallery,
+        items,
         downloadPlaceholderAndRefresh,
         incrementItemO,
+        ensureImageCompanion,
         updateItem,
+        sendClimaxHeartbeat,
         sendClimaxOEvent,
         stopClimaxSession,
       ]
@@ -1123,39 +1343,55 @@
         function preloadItem(item) {
           if (!item) return;
           if (item.type === "image") {
+            if (imageCacheRef.current.has(item.src)) return;
             const image = new Image();
+            image.decoding = "async";
             image.src = item.src;
+            imageCacheRef.current.set(item.src, image);
+            while (imageCacheRef.current.size > 200) {
+              const oldestKey = imageCacheRef.current.keys().next().value;
+              imageCacheRef.current.delete(oldestKey);
+            }
           } else if (item.type === "video" && item.external) {
             prefetchVideo(item.src);
           }
         }
+        for (let i = itemIndex + 1; i < Math.min(items.length, itemIndex + 4); i++) {
+          preloadItem(items[i]);
+        }
         const timer = setTimeout(async function () {
-          for (let i = itemIndex + 1; i < Math.min(items.length, itemIndex + 4); i++) {
-            preloadItem(items[i]);
-          }
           const end = Math.min(galleries.length, galleryIndex + 1 + preloadCount);
+          const targets = [];
           for (let index = galleryIndex + 1; index < end; index++) {
-            if (cancelled) return;
-            const gallery = galleries[index];
-            if (!gallery) continue;
-            try {
-              const media = await loadGalleryMedia(gallery.id);
-              if (cancelled) return;
-              for (const item of media.items) {
+            if (galleries[index]) targets.push(galleries[index]);
+          }
+          async function worker() {
+            while (!cancelled && targets.length) {
+              const gallery = targets.shift();
+              try {
+                const media = await loadGalleryMediaCached(gallery.id, false);
                 if (cancelled) return;
-                preloadItem(item);
+                for (const item of media.items) {
+                  if (cancelled) return;
+                  preloadItem(item);
+                }
+              } catch (err) {
+                // Prefetch failures are harmless; the media will load when navigated to.
               }
-            } catch (err) {
-              // Prefetch failures are harmless; the media will load when navigated to.
             }
           }
-        }, 250);
+          await Promise.all(
+            Array.from({ length: Math.min(3, targets.length) }, function () {
+              return worker();
+            })
+          );
+        }, 50);
         return function () {
           cancelled = true;
           clearTimeout(timer);
         };
       },
-      [galleries, galleryIndex, itemIndex, items, preloadCount, prefetchVideo]
+      [galleries, galleryIndex, itemIndex, items, preloadCount, prefetchVideo, loadGalleryMediaCached]
     );
 
     React.useEffect(
@@ -1181,21 +1417,7 @@
           return function () {};
         }
         setVideoLoading(true);
-        let promise = videoPrefetchRef.current.get(media.src);
-        if (!promise) {
-          promise = fetchBlobUrl(media.src)
-            .then(function (url) {
-              videoPrefetchRef.current.delete(media.src);
-              cacheBlobUrl(media.src, url);
-              return url;
-            })
-            .catch(function (err) {
-              videoPrefetchRef.current.delete(media.src);
-              throw err;
-            });
-          videoPrefetchRef.current.set(media.src, promise);
-        }
-        promise
+        requestVideoBlob(media.src, true)
           .then(function (url) {
             if (cancelled) return;
             setVideoSrc(url);
@@ -1210,7 +1432,7 @@
           cancelled = true;
         };
       },
-      [media, itemIndex, galleryIndex]
+      [media, itemIndex, galleryIndex, requestVideoBlob]
     );
 
     React.useEffect(

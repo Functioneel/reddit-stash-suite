@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from datetime import UTC, datetime
 
 from app.commands.download import (
@@ -119,6 +120,25 @@ def read_post(url, config, options, follow_redirect=True):
     }
 
 
+_PERFORMER_CACHE = {"key": None, "at": 0.0, "map": {}}
+_PERFORMER_CACHE_TTL = 30.0
+
+
+def _reddit_performer_map(stash):
+    """Cached lowercase source -> performer ID map (avoids one full Stash query per download)."""
+    key = (getattr(stash, "endpoint", ""), getattr(getattr(stash, "session", None), "headers", {}).get("ApiKey"))
+    now = time.monotonic()
+    if _PERFORMER_CACHE["key"] == key and now - _PERFORMER_CACHE["at"] < _PERFORMER_CACHE_TTL:
+        return _PERFORMER_CACHE["map"]
+
+    performers = {}
+    for performer in stash.get_reddit_performers():
+        for source in parse_reddit_urls(performer.get("urls")):
+            performers.setdefault(source, str(performer["id"]))
+    _PERFORMER_CACHE.update(key=key, at=now, map=performers)
+    return performers
+
+
 def find_performer(stash, author, subreddit):
     """(source name, performer ID) of the Stash performer whose Reddit URL matches the author or subreddit."""
     wanted = []
@@ -128,11 +148,7 @@ def find_performer(stash, author, subreddit):
         name = subreddit.lower()
         wanted.append(("user", name[2:]) if name.startswith("u_") else ("subreddit", name))
 
-    performers = {}
-    for performer in stash.get_reddit_performers():
-        for source in parse_reddit_urls(performer.get("urls")):
-            performers.setdefault(source, str(performer["id"]))
-
+    performers = _reddit_performer_map(stash)
     for source in wanted:
         if source in performers:
             return source[1], performers[source]
@@ -362,12 +378,28 @@ def sync_gallery(stash, db, post, files, performer_id):
         return None
 
     title = post.title or post.reddit_id
+    photographer = post_photographer(post)
     gallery = stash.find_gallery_by_url(post.url)
     if gallery:
         gallery_id = str(gallery["id"])
     else:
-        gallery_id = str(stash.create_gallery(title, post.url))
-        gallery = {"id": gallery_id, "title": title, "urls": [post.url], "performers": [], "tags": [], "scenes": []}
+        gallery_id = str(
+            stash.create_gallery(
+                title,
+                post.url,
+                photographer=photographer,
+                performer_ids=[performer_id] if performer_id else None,
+            )
+        )
+        gallery = {
+            "id": gallery_id,
+            "title": title,
+            "urls": [post.url],
+            "photographer": photographer,
+            "performers": [{"id": str(performer_id)}] if performer_id else [],
+            "tags": [],
+            "scenes": [],
+        }
         print(f"Created gallery {gallery_id}: {title}")
 
     companion_ids = []
@@ -379,9 +411,8 @@ def sync_gallery(stash, db, post, files, performer_id):
 
     linked = {str(p["id"]) for p in (gallery or {}).get("performers") or []}
     if performer_id and performer_id not in linked:
-        stash.add_performer("gallery", gallery_id, performer_id)
+        stash.add_performer("gallery", gallery_id, performer_id, existing=linked)
 
-    photographer = post_photographer(post)
     if photographer and (gallery or {}).get("photographer") != photographer:
         stash.update_gallery_photographer(gallery_id, photographer)
 

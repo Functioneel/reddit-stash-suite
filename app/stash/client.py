@@ -80,7 +80,7 @@ class StashClient:
         )
         return data["metadataScan"]
 
-    def wait_for_job(self, job_id, timeout=1800, interval=3):
+    def wait_for_job(self, job_id, timeout=1800, interval=1.0):
         """Wait until a Stash job leaves the queue. Returns its last known status."""
         deadline = time.monotonic() + timeout
         status = None
@@ -131,6 +131,28 @@ class StashClient:
         )
         return {file["path"]: scene["id"] for scene in data["findScenes"]["scenes"] for file in scene["files"]}
 
+    def get_scene_objects(self, root):
+        """Scenes below root with their linked tags/performers (for batch linking without N+1 queries)."""
+        data = self.query(
+            """
+            query($path: String!) {
+              findScenes(
+                scene_filter: { path: { value: $path, modifier: INCLUDES } }
+                filter: { per_page: -1 }
+              ) {
+                scenes {
+                  id
+                  files { path }
+                  tags { id }
+                  performers { id }
+                }
+              }
+            }
+            """,
+            {"path": root},
+        )
+        return data["findScenes"]["scenes"]
+
     def get_images(self, root):
         data = self.query(
             """
@@ -141,7 +163,10 @@ class StashClient:
               ) {
                 images {
                   id
+                  photographer
                   galleries { id }
+                  tags { id }
+                  performers { id }
                   visual_files {
                     ... on ImageFile { path }
                     ... on VideoFile { path }
@@ -172,7 +197,7 @@ class StashClient:
                 gallery_filter: { url: { value: "reddit.com", modifier: INCLUDES } }
                 filter: { per_page: -1 }
               ) {
-                galleries { id title urls photographer tags { id name } scenes { id title urls files { id } } performers { id } }
+                galleries { id title urls photographer tags { id name } scenes { id title urls files { id } tags { id } } performers { id } }
               }
             }
             """
@@ -191,7 +216,7 @@ class StashClient:
                 gallery_filter: { url: { value: $url, modifier: INCLUDES } }
                 filter: { per_page: -1 }
               ) {
-                galleries { id title urls photographer tags { id name } scenes { id title urls files { id } } performers { id } }
+                galleries { id title urls photographer tags { id name } scenes { id title urls files { id } tags { id } } performers { id } }
               }
             }
             """,
@@ -199,14 +224,19 @@ class StashClient:
         )
         return next((g for g in data["findGalleries"]["galleries"] if url in (g.get("urls") or [])), None)
 
-    def create_gallery(self, title, url, extra_urls=None):
+    def create_gallery(self, title, url, extra_urls=None, photographer=None, performer_ids=None):
         urls = [url] if url else []
         for extra in extra_urls or []:
             if extra and extra not in urls:
                 urls.append(extra)
+        payload = {"title": title, "urls": urls}
+        if photographer:
+            payload["photographer"] = photographer
+        if performer_ids:
+            payload["performer_ids"] = sorted({str(performer_id) for performer_id in performer_ids})
         data = self.query(
             "mutation($input: GalleryCreateInput!) { galleryCreate(input: $input) { id } }",
-            {"input": {"title": title, "urls": urls}},
+            {"input": payload},
         )
         return data["galleryCreate"]["id"]
 
@@ -243,11 +273,14 @@ class StashClient:
             {"input": {"gallery_id": str(gallery_id), "image_ids": [str(image_id) for image_id in image_ids]}},
         )
 
-    def create_fileless_scene(self, title, urls):
-        """Create a fileless scene (used as an external-media placeholder) and return its ID."""
+    def create_fileless_scene(self, title, urls, gallery_id=None):
+        """Create a fileless scene (placeholder / Climax companion) and return its ID."""
+        payload = {"title": title, "urls": [url for url in urls if url]}
+        if gallery_id is not None:
+            payload["gallery_ids"] = [str(gallery_id)]
         data = self.query(
             "mutation($input: SceneCreateInput!) { sceneCreate(input: $input) { id } }",
-            {"input": {"title": title, "urls": [url for url in urls if url]}},
+            {"input": payload},
         )
         return str(data["sceneCreate"]["id"])
 
@@ -309,14 +342,18 @@ class StashClient:
             return None
         return {str(performer["id"]) for performer in obj["performers"]}
 
-    def add_performer(self, kind, object_id, performer_id):
+    def add_performer(self, kind, object_id, performer_id, existing=None):
         """Add a performer without touching existing ones.
 
         Returns "added", "exists" or "missing" (object no longer in Stash).
+        Pass existing (known performer IDs) to skip the lookup query.
         """
-        existing = self.get_performer_ids(kind, object_id)
         if existing is None:
-            return "missing"
+            existing = self.get_performer_ids(kind, object_id)
+            if existing is None:
+                return "missing"
+        else:
+            existing = {str(value) for value in existing}
 
         performer_id = str(performer_id)
         if performer_id in existing:
@@ -364,11 +401,17 @@ class StashClient:
             return None
         return {str(tag["id"]) for tag in obj.get("tags") or []}
 
-    def add_tag(self, kind, object_id, tag_id):
-        """Add a tag to a scene, image or gallery without touching existing tags."""
-        existing = self.get_tag_ids(kind, object_id)
+    def add_tag(self, kind, object_id, tag_id, existing=None):
+        """Add a tag to a scene, image or gallery without touching existing tags.
+
+        Pass existing (known tag IDs) to skip the lookup query.
+        """
         if existing is None:
-            return "missing"
+            existing = self.get_tag_ids(kind, object_id)
+            if existing is None:
+                return "missing"
+        else:
+            existing = {str(value) for value in existing}
         tag_id = str(tag_id)
         if tag_id in existing:
             return "exists"

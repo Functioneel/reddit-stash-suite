@@ -42,13 +42,27 @@ def run(config):
             if file.post and (file.image_id is not None or file.scene_id is not None):
                 post_files[file.reddit_post_id].append(file)
 
+        if not post_files:
+            print("No Reddit media to sync")
+            return {"galleries_created": 0, "gallery_images_added": 0, "gallery_scenes_added": 0}
+
         gallery_map = stash.get_reddit_gallery_map()
         gallery_images = defaultdict(set)
         valid_image_ids = set()
+        image_tags = {}
+        image_photographers = {}
         for image in stash.get_images(config["downloads"]["root"]):
-            valid_image_ids.add(str(image["id"]))
+            image_id = str(image["id"])
+            valid_image_ids.add(image_id)
+            image_tags[image_id] = {str(tag["id"]) for tag in image.get("tags") or []}
+            image_photographers[image_id] = image.get("photographer")
             for gallery in image.get("galleries") or []:
-                gallery_images[str(gallery["id"])].add(str(image["id"]))
+                gallery_images[str(gallery["id"])].add(image_id)
+
+        scene_tags = {}
+        for gallery in gallery_map.values():
+            for scene in gallery.get("scenes") or []:
+                scene_tags[str(scene["id"])] = {str(tag["id"]) for tag in scene.get("tags") or []}
 
         print(f"Posts with media: {len(post_files)}, existing Reddit galleries: {len(gallery_map)}")
 
@@ -59,6 +73,9 @@ def run(config):
                 continue
 
             title = post.title or post.reddit_id
+            photographer = post_photographer(post)
+            performer_id = performers.get((post.source or "").strip().lower())
+
             # Drop stale image references left behind by externally deleted/partially pruned media.
             for file in files:
                 if (
@@ -85,12 +102,30 @@ def run(config):
                 if gallery.get("title") != title:
                     if not dry_run:
                         stash.update_gallery_title(gallery_id, title)
+                        gallery["title"] = title
                     updated += 1
             else:
                 print(f"Creating gallery: {title}")
-                gallery_id = None if dry_run else str(stash.create_gallery(title, post.url))
-                if gallery_id:
-                    gallery_map[post.url] = {"id": gallery_id, "title": title, "performers": [], "scenes": []}
+                gallery_id = None
+                if not dry_run:
+                    gallery_id = str(
+                        stash.create_gallery(
+                            title,
+                            post.url,
+                            photographer=photographer,
+                            performer_ids=[performer_id] if performer_id else None,
+                        )
+                    )
+                    gallery = {
+                        "id": gallery_id,
+                        "title": title,
+                        "urls": [post.url],
+                        "photographer": photographer,
+                        "performers": [{"id": performer_id}] if performer_id else [],
+                        "tags": [],
+                        "scenes": [],
+                    }
+                    gallery_map[post.url] = gallery
                 created += 1
 
             missing = [i for i in image_ids if i not in gallery_images.get(gallery_id, set())]
@@ -112,25 +147,30 @@ def run(config):
             placeholders = placeholder_scene_ids(gallery)
             if gallery_id and not dry_run and (scene_ids or placeholders or companion_ids):
                 try:
-                    existing_scenes = {str(s["id"]) for s in (gallery or {}).get("scenes") or []}
+                    existing_scenes = {str(s["id"]) for s in gallery.get("scenes") or []}
                     if set(scene_ids) - existing_scenes:
                         scenes_added += 1
                     update_gallery_scenes_after_download(stash, gallery, gallery_id, scene_ids, companion_ids)
-                    if gallery is not None:
-                        real_existing = existing_scenes - placeholders
-                        gallery["scenes"] = [
-                            {"id": sid, "files": [{"id": "kept"}], "urls": []}
-                            for sid in sorted(real_existing | set(scene_ids) | set(companion_ids))
-                        ]
+                    real_existing = existing_scenes - placeholders
+                    kept_ids = sorted(real_existing | set(scene_ids) | set(companion_ids))
+                    gallery["scenes"] = [
+                        {
+                            "id": sid,
+                            "files": [{"id": "kept"}],
+                            "urls": [],
+                            "tags": [{"id": tag_id} for tag_id in sorted(scene_tags.get(sid, set()))],
+                        }
+                        for sid in kept_ids
+                    ]
                 except Exception as error:
                     print(f"Failed to update scenes of gallery {gallery_id}: {error}")
 
-            performer_id = performers.get((post.source or "").strip().lower())
             linked_ids = {str(p["id"]) for p in (gallery or {}).get("performers") or []}
             if performer_id and gallery_id and not dry_run and performer_id not in linked_ids:
-                if stash.add_performer("gallery", gallery_id, performer_id) == "added":
+                if stash.add_performer("gallery", gallery_id, performer_id, existing=linked_ids) in ("added", "exists"):
                     performers_linked += 1
-                    gallery_map[post.url].setdefault("performers", []).append({"id": performer_id})
+                    linked_ids.add(performer_id)
+                    gallery.setdefault("performers", []).append({"id": performer_id})
 
             favorite_tag = next(
                 (
@@ -141,40 +181,56 @@ def run(config):
                 None,
             )
             if favorite_tag and gallery_id and not dry_run:
+                favorite_id = str(favorite_tag["id"])
                 for file in files:
                     try:
                         if file.image_id is not None:
-                            stash.add_tag("image", file.image_id, favorite_tag["id"])
+                            image_id = str(file.image_id)
+                            known = image_tags.setdefault(image_id, set())
+                            if favorite_id not in known:
+                                result = stash.add_tag("image", image_id, favorite_id, existing=known)
+                                if result in ("added", "exists"):
+                                    known.add(favorite_id)
                         if file.scene_id is not None:
-                            stash.add_tag("scene", file.scene_id, favorite_tag["id"])
+                            scene_id = str(file.scene_id)
+                            known = scene_tags.setdefault(scene_id, set())
+                            if favorite_id not in known:
+                                result = stash.add_tag("scene", scene_id, favorite_id, existing=known)
+                                if result in ("added", "exists"):
+                                    known.add(favorite_id)
                     except StashError as error:
                         if _is_not_found(error):
-                            file.image_id = None
+                            if file.image_id is not None and media_kind(file.path) == "image":
+                                file.image_id = None
+                            if file.scene_id is not None and media_kind(file.path) == "video":
+                                file.scene_id = None
                             file.stash_imported = False
                             file.performer_linked = False
                             db.commit()
                         print(f"Could not apply Favorite tag to {file.path}: {error}")
 
-            photographer = post_photographer(post)
             if photographer and gallery_id and not dry_run:
                 if (gallery or {}).get("photographer") != photographer:
                     try:
                         stash.update_gallery_photographer(gallery_id, photographer)
-                        gallery_map.setdefault(post.url, {}).setdefault("photographer", photographer)
-                        gallery_map[post.url]["photographer"] = photographer
+                        gallery["photographer"] = photographer
                     except StashError as error:
                         print(f"Could not set photographer of gallery {gallery_id}: {error}")
                 for file in files:
                     if file.image_id is not None:
+                        image_id = str(file.image_id)
+                        if image_photographers.get(image_id) == photographer:
+                            continue
                         try:
-                            stash.update_image_photographer(str(file.image_id), photographer)
+                            stash.update_image_photographer(image_id, photographer)
+                            image_photographers[image_id] = photographer
                         except StashError as error:
                             if _is_not_found(error):
                                 file.image_id = None
                                 file.stash_imported = False
                                 file.performer_linked = False
                                 db.commit()
-                            print(f"Could not set photographer of image {file.image_id}: {error}")
+                            print(f"Could not set photographer of image {image_id}: {error}")
 
             if gallery_id and not dry_run:
                 for file in files:

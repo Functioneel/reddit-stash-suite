@@ -56,7 +56,7 @@ def ensure_companion_scenes(stash, gallery, post_title, post_url, image_ids):
     """Create fileless companion scenes (for Climax O tracking) for downloaded images."""
     existing = companion_scene_map(gallery)
     ids = []
-    added = []
+    gallery_id = gallery.get("id") if gallery else None
     ordered_ids = sorted(
         {str(image_id) for image_id in image_ids},
         key=lambda value: (0, int(value)) if value.isdigit() else (1, value),
@@ -67,21 +67,20 @@ def ensure_companion_scenes(stash, gallery, post_title, post_url, image_ids):
             continue
         marker = companion_scene_marker(key)
         base_url = (post_url or "https://www.reddit.com/").split("#", 1)[0]
+        url = base_url + marker
         title = f"{post_title or 'Reddit image'} (image {index})"
         try:
-            scene_id = stash.create_fileless_scene(title, [base_url + marker])
+            scene_id = stash.create_fileless_scene(title, [url], gallery_id=gallery_id)
             existing[key] = scene_id
             ids.append(scene_id)
-            added.append(scene_id)
+            if gallery is not None and gallery.get("id") is not None:
+                scenes = gallery.get("scenes")
+                if not isinstance(scenes, list):
+                    scenes = []
+                    gallery["scenes"] = scenes
+                scenes.append({"id": scene_id, "title": title, "urls": [url], "files": []})
         except StashError as exc:
             print(f"Could not create Climax companion scene for image {key}: {exc}")
-    if added and gallery and gallery.get("id") is not None:
-        # Link immediately so a later failure/retry cannot create duplicate companion scenes.
-        existing_ids = {str(scene.get("id")) for scene in gallery.get("scenes") or [] if scene.get("id") is not None}
-        try:
-            stash.set_gallery_scene_ids(gallery["id"], existing_ids | set(added))
-        except StashError as exc:
-            print(f"Could not link companion scenes to gallery {gallery['id']}: {exc}")
     return ids
 
 
@@ -151,17 +150,14 @@ def _ensure_placeholder_scenes(stash, gallery_id, title, post_url, media_urls, e
             continue
         try:
             scene_id = stash.create_fileless_scene(
-                (title or "Reddit video") + " (external placeholder)", [media_url, post_url]
+                (title or "Reddit video") + " (external placeholder)",
+                [media_url, post_url],
+                gallery_id=gallery_id,
             )
             added.append(scene_id)
             existing_scene_urls.add(media_url)
         except StashError as exc:
             print(f"Could not create placeholder scene for {media_url}: {exc}")
-    if added:
-        try:
-            stash.set_gallery_scene_ids(gallery_id, set(existing_scene_ids) | set(added))
-        except StashError as exc:
-            print(f"Could not link placeholder scenes to gallery {gallery_id}: {exc}")
     return set(existing_scene_ids) | set(added)
 
 
@@ -225,13 +221,8 @@ def create_placeholder_galleries(config, posts):
 
         title = post.get("title") or post.get("reddit_id") or url
         try:
-            gallery_id = str(stash.create_gallery(title, url, media_urls))
             photographer = _author(post.get("author"))
-            if photographer:
-                try:
-                    stash.update_gallery_photographer(gallery_id, photographer)
-                except StashError:
-                    pass
+            gallery_id = str(stash.create_gallery(title, url, media_urls, photographer=photographer))
             scene_ids = _ensure_placeholder_scenes(
                 stash, gallery_id, title, url, media_urls, set(), set()
             )

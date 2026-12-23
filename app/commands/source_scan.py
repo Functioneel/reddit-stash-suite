@@ -268,6 +268,7 @@ def scan_sources(config, manual_only=False, limit=None, source_ids=None):
     new_urls = []
     new_posts = []
     batch_media = {}
+    existing_cache = {}
     delay = float(config.get("reddit", {}).get("request_delay_seconds") or 0)
 
     try:
@@ -290,17 +291,32 @@ def scan_sources(config, manual_only=False, limit=None, source_ids=None):
                 print(f"SOURCE FAILED {source.source_type}:{source.source_name}: {exc}")
                 continue
 
+            # One bulk lookup per source instead of one query per post.
+            missing_ids = {
+                post["reddit_id"]
+                for post in posts
+                if post.get("reddit_id") and post["reddit_id"] not in existing_cache
+            }
+            if missing_ids:
+                missing_ids = list(missing_ids)
+                for start in range(0, len(missing_ids), 500):
+                    chunk = missing_ids[start : start + 500]
+                    for row in db.query(RedditPost).filter(RedditPost.reddit_id.in_(chunk)).all():
+                        existing_cache[row.reddit_id] = row
+
             source.last_scan = utcnow()
             new_here = 0
             for post in posts:
-                existing = db.query(RedditPost).filter_by(reddit_id=post["reddit_id"]).first()
+                existing = existing_cache.get(post["reddit_id"])
                 if existing:
                     if existing.posted_at is None and post.get("posted_at"):
                         existing.posted_at = post["posted_at"]
                     if not existing.author and post.get("author"):
                         existing.author = post["author"]
                     if post.get("media_urls"):
-                        existing.media_urls = json.dumps(post["media_urls"])
+                        media_urls_json = json.dumps(post["media_urls"])
+                        if existing.media_urls != media_urls_json:
+                            existing.media_urls = media_urls_json
                     skipped += 1
                     continue
 
@@ -316,18 +332,18 @@ def scan_sources(config, manual_only=False, limit=None, source_ids=None):
                 post_source = source.source_name
                 if source.source_type == "multireddit" and post.get("subreddit"):
                     post_source = post["subreddit"].lower()
-                db.add(
-                    RedditPost(
-                        reddit_id=post["reddit_id"],
-                        source=post_source,
-                        url=post["url"],
-                        title=post.get("title"),
-                        author=post.get("author"),
-                        posted_at=post.get("posted_at"),
-                        media_urls=json.dumps(post.get("media_urls") or []),
-                        downloaded=False,
-                    )
+                row = RedditPost(
+                    reddit_id=post["reddit_id"],
+                    source=post_source,
+                    url=post["url"],
+                    title=post.get("title"),
+                    author=post.get("author"),
+                    posted_at=post.get("posted_at"),
+                    media_urls=json.dumps(post.get("media_urls") or []),
+                    downloaded=False,
                 )
+                db.add(row)
+                existing_cache[post["reddit_id"]] = row
                 new_urls.append(post["url"])
                 new_posts.append(
                     {
