@@ -387,6 +387,7 @@
     const [actionError, setActionError] = React.useState(null);
     const [downloadBusy, setDownloadBusy] = React.useState(false);
     const [downloadMessage, setDownloadMessage] = React.useState(null);
+    const [menuOpen, setMenuOpen] = React.useState(false);
     const [preloadCount, setPreloadCount] = React.useState(function () {
       try {
         const stored = Number(window.localStorage.getItem(PRELOAD_KEY));
@@ -398,6 +399,8 @@
     const videoRef = React.useRef(null);
     const containerRef = React.useRef(null);
     const loadTokenRef = React.useRef(0);
+    const slideRef = React.useRef(null);
+    const gestureRef = React.useRef(null);
     const climaxRef = React.useRef({
       configured: false,
       baseUrl: "",
@@ -1228,6 +1231,161 @@
       [galleryIndex, galleries.length, navigateTo]
     );
 
+    const setSlideStyle = React.useCallback(function (x, y, animate, opacity) {
+      const node = slideRef.current;
+      if (!node) return;
+      node.style.transition = animate
+        ? "transform 220ms cubic-bezier(0.22, 0.61, 0.36, 1), opacity 180ms ease"
+        : "none";
+      node.style.transform = "translate3d(" + x + "px," + y + "px,0)";
+      node.style.opacity = opacity == null ? "1" : String(opacity);
+    }, []);
+
+    React.useEffect(
+      function () {
+        gestureRef.current = null;
+        setSlideStyle(0, 0, false, 1);
+      },
+      [media, itemIndex, galleryIndex, setSlideStyle]
+    );
+
+    React.useEffect(
+      function () {
+        return function () {
+          gestureRef.current = null;
+        };
+      },
+      []
+    );
+
+    const onStageTouchStart = React.useCallback(function (event) {
+      if (gestureRef.current && gestureRef.current.busy) return;
+      gestureRef.current = null;
+      if (!event.touches || event.touches.length !== 1) return;
+      const touch = event.touches[0];
+      const target = event.target;
+      if (
+        target &&
+        target.closest &&
+        target.closest("button, input, select, textarea, a, label")
+      ) {
+        return;
+      }
+      if (target && target.tagName === "VIDEO") {
+        const rect = target.getBoundingClientRect();
+        // Leave the native bottom controls/scrubber alone.
+        if (touch.clientY > rect.bottom - 56) return;
+      }
+      gestureRef.current = {
+        startX: touch.clientX,
+        startY: touch.clientY,
+        at: Date.now(),
+        axis: null,
+        dx: 0,
+        dy: 0,
+        busy: false,
+      };
+    }, []);
+
+    const onStageTouchMove = React.useCallback(
+      function (event) {
+        const gesture = gestureRef.current;
+        if (!gesture || gesture.busy || !event.touches || event.touches.length !== 1) return;
+        const touch = event.touches[0];
+        const dx = touch.clientX - gesture.startX;
+        const dy = touch.clientY - gesture.startY;
+        if (!gesture.axis) {
+          if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+          gesture.axis = Math.abs(dx) > Math.abs(dy) ? "x" : "y";
+        }
+        const canNext = itemIndex + 1 < items.length || galleryIndex + 1 < galleries.length;
+        const canPrev = itemIndex > 0 || galleryIndex > 0;
+        let outX = 0;
+        let outY = 0;
+        if (gesture.axis === "x") {
+          const blocked = (dx < 0 && !canNext) || (dx > 0 && !canPrev);
+          outX = blocked ? dx * 0.25 : dx;
+          outY = dy * 0.12;
+        } else {
+          const blocked = (dy < 0 && !canNext) || (dy > 0 && !canPrev);
+          outY = blocked ? dy * 0.25 : dy;
+          outX = dx * 0.12;
+        }
+        gesture.dx = outX;
+        gesture.dy = outY;
+        const viewport = Math.max(window.innerWidth || 360, window.innerHeight || 640);
+        const distance = Math.abs(gesture.axis === "x" ? outX : outY);
+        const opacity = Math.max(0.55, 1 - distance / (viewport * 1.5));
+        setSlideStyle(outX, outY, false, opacity);
+        if (event.cancelable) event.preventDefault();
+      },
+      [itemIndex, items.length, galleryIndex, galleries.length, setSlideStyle]
+    );
+
+    const finishStageGesture = React.useCallback(
+      function (cancelled) {
+        const gesture = gestureRef.current;
+        if (!gesture) return;
+        gestureRef.current = null;
+        if (cancelled || !gesture.axis) {
+          setSlideStyle(0, 0, true, 1);
+          return;
+        }
+        const primary = gesture.axis === "x" ? gesture.dx : gesture.dy;
+        const viewport =
+          gesture.axis === "x" ? window.innerWidth || 360 : window.innerHeight || 640;
+        const threshold = Math.min(120, Math.max(56, viewport * 0.14));
+        const elapsed = Math.max(1, Date.now() - gesture.at);
+        const velocity = Math.abs(primary) / elapsed;
+        const shouldAdvance = Math.abs(primary) >= threshold || (velocity > 0.45 && Math.abs(primary) >= 28);
+        if (!shouldAdvance) {
+          setSlideStyle(0, 0, true, 1);
+          return;
+        }
+        const next = primary < 0;
+        const canMove = next
+          ? itemIndex + 1 < items.length || galleryIndex + 1 < galleries.length
+          : itemIndex > 0 || galleryIndex > 0;
+        if (!canMove) {
+          setSlideStyle(0, 0, true, 1);
+          return;
+        }
+        const width = window.innerWidth || 360;
+        const height = window.innerHeight || 640;
+        const targetX = gesture.axis === "x" ? (next ? -width : width) : 0;
+        const targetY = gesture.axis === "y" ? (next ? -height : height) : 0;
+        gestureRef.current = { busy: true };
+        setSlideStyle(targetX, targetY, true, 0.35);
+        window.setTimeout(function () {
+          if (next) goNext();
+          else goPrev();
+        }, 175);
+      },
+      [
+        goNext,
+        goPrev,
+        itemIndex,
+        items.length,
+        galleryIndex,
+        galleries.length,
+        setSlideStyle,
+      ]
+    );
+
+    const onStageTouchEnd = React.useCallback(
+      function () {
+        finishStageGesture(false);
+      },
+      [finishStageGesture]
+    );
+
+    const onStageTouchCancel = React.useCallback(
+      function () {
+        finishStageGesture(true);
+      },
+      [finishStageGesture]
+    );
+
     const prevGallery = React.useCallback(
       function () {
         if (galleryIndex > 0) {
@@ -1463,202 +1621,301 @@
 
     return h(
       "div",
-      { className: "gallery-mixed-player", ref: containerRef },
+      {
+        className: "gallery-mixed-player" + (menuOpen ? " gallery-mixed-player-menu-open" : ""),
+        ref: containerRef,
+      },
       h(
         "div",
         { className: "gallery-mixed-player-bar" },
         h(
           "div",
           { className: "gallery-mixed-player-status" },
-          h("strong", null, "Gallery Player"),
-          h("span", null, statusText),
+          h("strong", { className: "gallery-mixed-player-brand" }, "Gallery Player"),
+          h("span", { className: "gallery-mixed-player-status-text" }, statusText),
           mediaText ? h("span", { className: "gallery-mixed-player-meta" }, mediaText) : null
         ),
         h(
           "div",
           { className: "gallery-mixed-player-controls" },
-          h(Button, { size: "sm", variant: "secondary", onClick: goPrev, title: "Previous (Left arrow)" }, "Prev"),
-          h(Button, { size: "sm", variant: "secondary", onClick: goNext, title: "Next (Right arrow)" }, "Next"),
           h(
-            Button,
-            {
-              size: "sm",
-              variant: "secondary",
-              onClick: goToStart,
-              disabled: loading || (!finished && galleryIndex === 0 && itemIndex === 0),
-              title: "First item of the whole library (Home)",
-            },
-            "Start"
-          ),
-          h(
-            Button,
-            { size: "sm", variant: "secondary", onClick: prevGallery, disabled: galleryIndex <= 0 && itemIndex <= 0 },
-            "Prev gallery"
-          ),
-          h(
-            Button,
-            { size: "sm", variant: "secondary", onClick: nextGallery, disabled: galleryIndex >= galleries.length - 1 },
-            "Next gallery"
-          ),
-          h(
-            "label",
-            {
-              className: "gallery-mixed-player-preload",
-              title: "Number of upcoming galleries to preload (0 = off). Images are preloaded and external placeholder videos are cached.",
-            },
-            "Preload ",
-            h("input", {
-              type: "number",
-              className: "gallery-mixed-player-preload-input",
-              min: "0",
-              step: "1",
-              value: preloadCount,
-              onChange: changePreloadCount,
-            }),
-            " next"
-          ),
-          media && media.external && redditPostUrl(currentGallery)
-            ? h(
-                Button,
-                {
-                  size: "sm",
-                  variant: "success",
-                  onClick: queueDownload,
-                  disabled: downloadBusy || actionBusy,
-                  title: "Download this post, refresh the gallery and show the media here",
+            "div",
+            { className: "gallery-mixed-player-controls-primary" },
+            h(
+              Button,
+              {
+                size: "sm",
+                variant: "secondary",
+                className: "gallery-mixed-player-btn-prev",
+                onClick: goPrev,
+                title: "Previous (swipe down/right or Left arrow)",
+              },
+              "Prev"
+            ),
+            h(
+              Button,
+              {
+                size: "sm",
+                variant: "secondary",
+                className: "gallery-mixed-player-btn-next",
+                onClick: goNext,
+                title: "Next (swipe up/left or Right arrow)",
+              },
+              "Next"
+            ),
+            h(
+              Button,
+              {
+                size: "sm",
+                variant: "secondary",
+                className: "gallery-mixed-player-btn-o",
+                onClick: incrementO,
+                disabled: actionBusy || downloadBusy || !media || (!media.stashId && !redditPostUrl(currentGallery)),
+                title:
+                  media && media.stashId
+                    ? "Increase O Count by 1 (O)"
+                    : "Download this post, refresh the gallery and increase O Count (O)",
+              },
+              "O +1" + (media && media.o_counter ? " (" + media.o_counter + ")" : "")
+            ),
+            h(
+              Button,
+              {
+                size: "sm",
+                variant: favorite ? "danger" : "secondary",
+                className: "gallery-mixed-player-btn-favorite",
+                onClick: toggleFavorite,
+                disabled: actionBusy || !media || (!media.stashId && !(currentGallery && currentGallery.id != null)),
+                title:
+                  media && media.stashId
+                    ? "Add/remove Favorite tag (R)"
+                    : "Toggle Favorite tag on this gallery now; copied to media when downloaded (R)",
+              },
+              favorite ? "★ Fav" : "☆ Fav"
+            ),
+            h(
+              Button,
+              {
+                size: "sm",
+                variant: "secondary",
+                className: "gallery-mixed-player-menu-toggle",
+                onClick: function () {
+                  setMenuOpen(function (open) {
+                    return !open;
+                  });
                 },
-                downloadBusy ? "Downloading..." : "Download media"
-              )
-            : null,
-          h(
-            Button,
-            {
-              size: "sm",
-              variant: "secondary",
-              onClick: openCurrent,
-              title: media && media.stashId ? "Open in Stash (Enter)" : "Open external media source (Enter)",
-            },
-            media && media.stashId ? "Open in Stash" : "Open source"
+                title: "More controls",
+                "aria-expanded": menuOpen,
+              },
+              menuOpen ? "Less" : "More"
+            )
           ),
           h(
-            Button,
-            {
-              size: "sm",
-              variant: favorite ? "danger" : "secondary",
-              onClick: toggleFavorite,
-              disabled: actionBusy || !media || (!media.stashId && !(currentGallery && currentGallery.id != null)),
-              title:
-                media && media.stashId
-                  ? "Add/remove Favorite tag (R)"
-                  : "Toggle Favorite tag on this gallery now; copied to media when downloaded (R)",
-            },
-            favorite ? "♥ Favorite tag" : "♡ Add Favorite tag"
-          ),
-          h(
-            Button,
-            {
-              size: "sm",
-              variant: "secondary",
-              onClick: incrementO,
-              disabled: actionBusy || downloadBusy || !media || (!media.stashId && !redditPostUrl(currentGallery)),
-              title:
-                media && media.stashId
-                  ? "Increase O Count by 1 (O)"
-                  : "Download this post, refresh the gallery and increase O Count (O)",
-            },
-            "O +1" + (media && media.o_counter ? " (" + media.o_counter + ")" : "")
-          ),
-          h(Button, { size: "sm", variant: "secondary", onClick: toggleFullscreen, title: "Fullscreen (F)" }, "Fullscreen"),
-          h(Button, { size: "sm", variant: "danger", onClick: exit, title: "Exit (Esc)" }, "Exit"),
-          downloadMessage ? h("span", { className: "text-success small ml-1" }, downloadMessage) : null
+            "div",
+            { className: "gallery-mixed-player-controls-secondary" },
+            h(
+              Button,
+              {
+                size: "sm",
+                variant: "secondary",
+                onClick: goToStart,
+                disabled: loading || (!finished && galleryIndex === 0 && itemIndex === 0),
+                title: "First item of the whole library (Home)",
+              },
+              "Start"
+            ),
+            h(
+              Button,
+              {
+                size: "sm",
+                variant: "secondary",
+                onClick: prevGallery,
+                disabled: galleryIndex <= 0 && itemIndex <= 0,
+              },
+              "Prev gallery"
+            ),
+            h(
+              Button,
+              {
+                size: "sm",
+                variant: "secondary",
+                onClick: nextGallery,
+                disabled: galleryIndex >= galleries.length - 1,
+              },
+              "Next gallery"
+            ),
+            h(
+              "label",
+              {
+                className: "gallery-mixed-player-preload",
+                title:
+                  "Number of upcoming galleries to preload (0 = off). Images are preloaded and external placeholder videos are cached.",
+              },
+              "Preload ",
+              h("input", {
+                type: "number",
+                className: "gallery-mixed-player-preload-input",
+                min: "0",
+                step: "1",
+                inputMode: "numeric",
+                value: preloadCount,
+                onChange: changePreloadCount,
+              }),
+              " next"
+            ),
+            media && media.external && redditPostUrl(currentGallery)
+              ? h(
+                  Button,
+                  {
+                    size: "sm",
+                    variant: "success",
+                    onClick: queueDownload,
+                    disabled: downloadBusy || actionBusy,
+                    title: "Download this post, refresh the gallery and show the media here",
+                  },
+                  downloadBusy ? "Downloading..." : "Download media"
+                )
+              : null,
+            h(
+              Button,
+              {
+                size: "sm",
+                variant: "secondary",
+                onClick: openCurrent,
+                title:
+                  media && media.stashId ? "Open in Stash (Enter)" : "Open external media source (Enter)",
+              },
+              media && media.stashId ? "Open in Stash" : "Open source"
+            ),
+            h(
+              Button,
+              {
+                size: "sm",
+                variant: "secondary",
+                className: "gallery-mixed-player-desktop-only",
+                onClick: toggleFullscreen,
+                title: "Fullscreen (F)",
+              },
+              "Fullscreen"
+            ),
+            h(Button, { size: "sm", variant: "danger", onClick: exit, title: "Exit (Esc)" }, "Exit"),
+            downloadMessage
+              ? h("span", { className: "gallery-mixed-player-download-msg text-success small ml-1" }, downloadMessage)
+              : null
+          )
         )
       ),
       error && h("div", { className: "gallery-mixed-player-error" }, error),
       actionError && h("div", { className: "gallery-mixed-player-error" }, actionError),
-      loading && h("div", { className: "gallery-mixed-player-center" }, h(Spinner, { animation: "border" }), h("span", null, "Loading...")),
-      !loading && finished && !error &&
+      loading &&
+        h(
+          "div",
+          { className: "gallery-mixed-player-center" },
+          h(Spinner, { animation: "border" }),
+          h("span", null, "Loading...")
+        ),
+      !loading &&
+        finished &&
+        !error &&
         h(
           "div",
           { className: "gallery-mixed-player-center" },
           h("div", null, galleries.length ? "Finished all galleries." : "No galleries found."),
           h(Button, { variant: "primary", onClick: restart, className: "mt-2" }, "Restart")
         ),
-      !loading && !finished && media &&
+      !loading &&
+        !finished &&
+        media &&
         h(
           "div",
-          { className: "gallery-mixed-player-stage" },
-          media.type === "image"
-            ? h("img", {
-                key: media.key,
-                src: media.src,
-                alt: media.title,
-                className: "gallery-mixed-player-media",
-              })
-            : media.type === "embed"
-              ? h("iframe", {
-                  key: media.key,
+          {
+            className: "gallery-mixed-player-stage",
+            onTouchStart: onStageTouchStart,
+            onTouchMove: onStageTouchMove,
+            onTouchEnd: onStageTouchEnd,
+            onTouchCancel: onStageTouchCancel,
+          },
+          h(
+            "div",
+            {
+              key: media.key,
+              ref: slideRef,
+              className: "gallery-mixed-player-slide",
+            },
+            media.type === "image"
+              ? h("img", {
                   src: media.src,
-                  className: "gallery-mixed-player-media gallery-mixed-player-embed",
-                  allow: "autoplay; fullscreen; encrypted-media",
-                  allowFullScreen: true,
-                  frameBorder: 0,
-                })
-              : media.external && videoError
-                ? h(
-                    "div",
-                    { className: "gallery-mixed-player-center" },
-                    h("div", null, "Could not load placeholder video: " + videoError),
-                    h(Button, { variant: "primary", onClick: goNext, className: "mt-2" }, "Next")
-                  )
-                : h("video", {
-                    key: media.key,
-                    ref: videoRef,
-                    src: videoSrc || undefined,
-                    poster: media.poster,
-                    className: "gallery-mixed-player-media",
-                    playsInline: true,
-                    autoPlay: true,
-                    loop: true,
-                    controls: true,
-                    preload: "auto",
-                    onPlay: function () {
-                      setNeedsPlayClick(false);
-                      sendClimaxHeartbeat("playing");
-                    },
-                    onPause: function () {
-                      sendClimaxHeartbeat("paused");
-                    },
-                    onEnded: function () {
-                      sendClimaxHeartbeat("paused");
-                    },
-                    onError: function () {
-                      if (media.external) setVideoError("video playback failed");
-                    },
-                  }),
-          needsPlayClick &&
-            h(
-              "div",
-              { className: "gallery-mixed-player-play-overlay" },
-              h(
-                Button,
-                {
-                  variant: "primary",
-                  size: "lg",
-                  onClick: function () {
-                    const video = videoRef.current;
-                    if (!video) return;
-                    video.muted = false;
-                    setNeedsPlayClick(false);
-                    const promise = video.play();
-                    if (promise && promise.catch) promise.catch(function () {});
+                  alt: media.title,
+                  className: "gallery-mixed-player-media",
+                  draggable: false,
+                  onDragStart: function (event) {
+                    event.preventDefault();
                   },
-                },
-                "Click to play (unmuted)"
-              )
-            ),
-          videoLoading &&
-            h("div", { className: "gallery-mixed-player-loading-overlay" }, h(Spinner, { animation: "border" })),
-          h("div", { className: "gallery-mixed-player-caption" }, media.title)
+                })
+              : media.type === "embed"
+                ? h("iframe", {
+                    src: media.src,
+                    className: "gallery-mixed-player-media gallery-mixed-player-embed",
+                    allow: "autoplay; fullscreen; encrypted-media",
+                    allowFullScreen: true,
+                    frameBorder: 0,
+                  })
+                : media.external && videoError
+                  ? h(
+                      "div",
+                      { className: "gallery-mixed-player-center" },
+                      h("div", null, "Could not load placeholder video: " + videoError),
+                      h(Button, { variant: "primary", onClick: goNext, className: "mt-2" }, "Next")
+                    )
+                  : h("video", {
+                      ref: videoRef,
+                      src: videoSrc || undefined,
+                      poster: media.poster,
+                      className: "gallery-mixed-player-media",
+                      playsInline: true,
+                      autoPlay: true,
+                      loop: true,
+                      controls: true,
+                      preload: "auto",
+                      onPlay: function () {
+                        setNeedsPlayClick(false);
+                        sendClimaxHeartbeat("playing");
+                      },
+                      onPause: function () {
+                        sendClimaxHeartbeat("paused");
+                      },
+                      onEnded: function () {
+                        sendClimaxHeartbeat("paused");
+                      },
+                      onError: function () {
+                        if (media.external) setVideoError("video playback failed");
+                      },
+                    }),
+            needsPlayClick &&
+              h(
+                "div",
+                { className: "gallery-mixed-player-play-overlay" },
+                h(
+                  Button,
+                  {
+                    variant: "primary",
+                    size: "lg",
+                    onClick: function () {
+                      const video = videoRef.current;
+                      if (!video) return;
+                      video.muted = false;
+                      setNeedsPlayClick(false);
+                      const promise = video.play();
+                      if (promise && promise.catch) promise.catch(function () {});
+                    },
+                  },
+                  "Tap to play (unmuted)"
+                )
+              ),
+            videoLoading &&
+              h("div", { className: "gallery-mixed-player-loading-overlay" }, h(Spinner, { animation: "border" })),
+            h("div", { className: "gallery-mixed-player-caption" }, media.title)
+          )
         )
     );
   }
