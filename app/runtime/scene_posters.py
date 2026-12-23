@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 from app.settings import DATA_DIR
@@ -66,6 +67,52 @@ class ScenePosterCache:
                 event = self._pending.pop(scene_id, None)
             if event is not None:
                 event.set()
+
+    def warm(self, items, workers=3):
+        """Generate missing posters in background threads, newest-first order as supplied."""
+        todo = deque()
+        for scene_id, source_path in items:
+            try:
+                scene_id = int(scene_id)
+            except (TypeError, ValueError):
+                continue
+            if source_path and self.get_path(scene_id) is None:
+                todo.append((scene_id, source_path))
+        if not todo:
+            return 0
+        total = len(todo)
+        count_lock = threading.Lock()
+
+        def worker():
+            while True:
+                with count_lock:
+                    if not todo:
+                        return
+                    scene_id, source_path = todo.popleft()
+                if self.get_path(scene_id) is not None:
+                    continue
+                event = None
+                with self._lock:
+                    event = self._pending.get(scene_id)
+                    if event is None:
+                        event = threading.Event()
+                        self._pending[scene_id] = event
+                        own = True
+                    else:
+                        own = False
+                if not own:
+                    continue
+                try:
+                    self._extract(scene_id, source_path)
+                finally:
+                    with self._lock:
+                        event = self._pending.pop(scene_id, None)
+                    if event is not None:
+                        event.set()
+
+        for index in range(max(1, min(int(workers), 4))):
+            threading.Thread(target=worker, name=f"scene-poster-warm-{index}", daemon=True).start()
+        return total
 
     def _extract(self, scene_id, source_path):
         ffmpeg = shutil.which("ffmpeg")

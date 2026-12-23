@@ -62,6 +62,33 @@ def test_scene_poster_retries_start_frame_when_first_extract_fails(tmp_path, mon
     cache.close()
 
 
+def test_scene_poster_warm_generates_missing_posters(tmp_path):
+    import threading
+    import time
+
+    cache = ScenePosterCache(str(tmp_path / "posters"), workers=1)
+    started = threading.Event()
+
+    def fake_extract(scene_id, source_path):
+        started.set()
+        with open(cache.path_for(scene_id), "wb") as handle:
+            handle.write(b"\xff\xd8warmed")
+        return True
+
+    cache._extract = fake_extract
+    queued = cache.warm([(101, "/tmp/a.mp4"), (102, "/tmp/b.mp4")], workers=1)
+    assert queued == 2
+    deadline = time.time() + 3
+    while time.time() < deadline and not (cache.get_path(101) and cache.get_path(102)):
+        time.sleep(0.01)
+    assert started.is_set()
+    assert cache.get_path(101)
+    assert cache.get_path(102)
+    # Existing posters are skipped on the next warm pass.
+    assert cache.warm([(101, "/tmp/a.mp4"), (102, "/tmp/b.mp4")], workers=1) == 0
+    cache.close()
+
+
 def test_scene_poster_endpoint_serves_cached_jpeg(tmp_path, monkeypatch):
     cache = ScenePosterCache(str(tmp_path / "posters"), workers=1)
     path = cache.path_for(2825)

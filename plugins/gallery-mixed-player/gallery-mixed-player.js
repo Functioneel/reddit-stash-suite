@@ -500,10 +500,20 @@
     };
 
     try {
+      const parseStarted = DEBUG_ENABLED ? performance.now() : 0;
       buffer.fileStart = 0;
       mp4.appendBuffer(buffer);
       mp4.flush();
       session.buffer = null;
+      if (DEBUG_ENABLED) {
+        const parseMs = Math.round((performance.now() - parseStarted) * 10) / 10;
+        if (window.__gmpDebug) {
+          if (!window.__gmpDebug.parseTimes) window.__gmpDebug.parseTimes = [];
+          window.__gmpDebug.parseTimes.push(Math.round(parseMs));
+          if (window.__gmpDebug.parseTimes.length > 8) window.__gmpDebug.parseTimes.shift();
+        }
+        debugEvent("mse-parse-" + Math.round(parseMs) + "ms", { ms: parseMs, bytes: buffer.byteLength });
+      }
     } catch (err) {
       debugEvent("mse-open-error", { error: errorMessage(err) });
       onError("MP4 open failed: " + errorMessage(err));
@@ -1475,7 +1485,6 @@
       function (item) {
         if (!item || item.type !== "video" || !item.src) return;
         if (gestureRef.current) return;
-        if (isGeckoBrowser()) return;
         if (item.external) {
           // External clips are covered by the server prefetch + hidden-slot prewarm (next) or the
           // cached static proxy Range stream (previous); a second detached video load only adds
@@ -2320,6 +2329,9 @@
     React.useLayoutEffect(
       function () {
         gestureRef.current = null;
+        // Unhide the ambient backdrop before the new slide's first paint so a cross-gallery peek
+        // image still decoding can never expose a pure black frame between clips.
+        setVideoPlaying(false);
         if (peekClearTimerRef.current) {
           clearTimeout(peekClearTimerRef.current);
           peekClearTimerRef.current = null;
@@ -3721,7 +3733,9 @@
                   "]"
                 : "") +
               " hist=" +
-              history;
+              history +
+              " parse=" +
+              (window.__gmpDebug.parseTimes || []).slice(-4).join(",");
             el.textContent = text;
             stats.sequenceMode = seq || null;
           } catch (err) {}
@@ -3999,7 +4013,9 @@
         className:
           "gallery-mixed-player" +
           (menuOpen ? " gallery-mixed-player-menu-open" : "") +
-          (videoPlaying ? " gallery-mixed-player-video-playing" : ""),
+          // Keep the dim ambient backdrop visible while a transition peek is still on screen
+          // (Gecko play can fire before the peek image paints); hide it once playback is revealed.
+          (videoPlaying && !peek ? " gallery-mixed-player-video-playing" : ""),
         ref: containerRef,
       },
       h("div", {
@@ -4242,6 +4258,17 @@
                       alt: "",
                       className: "gallery-mixed-player-media",
                       draggable: false,
+                      // Show the validated Stash cover underneath while the first-frame thumb
+                      // loads so a cold thumbnail can never make the transition black.
+                      style:
+                        peek.item && peek.item.poster
+                          ? {
+                              backgroundImage: 'url("' + backdropUrl(peek.item.poster) + '")',
+                              backgroundPosition: "center",
+                              backgroundSize: "contain",
+                              backgroundRepeat: "no-repeat",
+                            }
+                          : null,
                       onError: function (event) {
                         const img = event.currentTarget;
                         const fallback = peek.item && peek.item.poster;

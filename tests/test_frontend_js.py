@@ -154,6 +154,12 @@ def test_gallery_mixed_player_mobile_navigation_guards_present():
     assert "const preloadMediaVideo = React.useCallback(" in text
     assert "const disposeVideoPreloader = React.useCallback(" in text
     assert "videoPreloadersRef.current" in text
+    # Local next/prev preloaders run on Gecko too (not skipped like external clips).
+    assert 'if (!item || item.type !== "video" || !item.src) return;' in text
+    assert "if (gestureRef.current) return;\n        if (item.external) {" in text
+    # Backdrop stays visible while a transition peek is on screen (hidden once revealed).
+    assert '(videoPlaying && !peek ? " gallery-mixed-player-video-playing" : "")' in text
+    assert "Unhide the ambient backdrop before the new slide's first paint" in text
     assert "revealRaf1 = requestAnimationFrame(function () {" in text
     assert "revealRaf2 = requestAnimationFrame(revealCurrent);" in text
     # Hidden prewarm/preloaders stay paused (never play()) and background warming waits for the

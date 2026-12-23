@@ -1,6 +1,7 @@
 import hmac
 import json
 import os
+import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urljoin, urlparse
@@ -244,6 +245,8 @@ async def lifespan(app):
     scheduler.start()
     try:
         apply_scheduler_config(load_scheduler_config())
+        if os.environ.get("SCENE_POSTER_WARM_ON_START", "1") != "0":
+            threading.Thread(target=warm_scene_posters, name="scene-poster-warm-startup", daemon=True).start()
         yield
     finally:
         scheduler.shutdown(wait=False)
@@ -668,6 +671,36 @@ def media_cache_status():
 
 
 SCENE_POSTER_QUERY = "query($id: ID!) { findScene(id: $id) { id files { path } } }"
+SCENE_POSTER_WARM_QUERY = (
+    "query($page: Int) { findScenes(filter: { per_page: 200, page: $page, "
+    'sort: "created_at", direction: DESC }) { count scenes { id files { path } } } }'
+)
+
+
+def warm_scene_posters():
+    """Fetch local scene paths from Stash and generate missing thumbnails in background."""
+    try:
+        client = StashClient.from_config(config)
+        cache = get_scene_poster_cache()
+        items = []
+        page = 1
+        while page <= 50:
+            data = client.query(SCENE_POSTER_WARM_QUERY, {"page": page})
+            result = (data or {}).get("findScenes") or {}
+            scenes = result.get("scenes") or []
+            total = int(result.get("count") or 0)
+            for scene in scenes:
+                files = scene.get("files") or []
+                source_path = next((item.get("path") for item in files if item.get("path")), None)
+                if source_path and scene.get("id") is not None:
+                    items.append((scene["id"], source_path))
+            if not scenes or page * 200 >= total:
+                break
+            page += 1
+        queued = cache.warm(items)
+        print(f"Scene poster warm: queued {queued} of {len(items)} local scenes", flush=True)
+    except Exception as exc:
+        print(f"Scene poster warm failed: {exc}", flush=True)
 
 
 @app.get("/api/scene-poster/{scene_id}")

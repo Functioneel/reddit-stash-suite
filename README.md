@@ -341,8 +341,13 @@ Job:
   images use cached first-frame JPEGs from the agent (`/api/scene-poster/<scene_id>`, exposed as
   `/gmp-thumb/<scene_id>` via nginx); this fixes Stash covers taken at a later timestamp (visible
   jump from thumbnail to motion) and coverless scenes whose Stash screenshot is a giant SVG play
-  icon. The fallback poster check still rejects SVG/tiny placeholder screenshots. Short local videos mount
-  a standby element only after first frames + idle (natural-end pause is ignored and the standby is
+  icon. The agent warms missing posters for all local Stash scenes in the background on startup
+  (newest galleries first, 3 workers), so peek images are ready before a swipe; the fallback poster
+  check still rejects SVG/tiny placeholder screenshots. Paused next/prev local-video preloaders run
+  on both Chrome and Gecko phones (external clips still use server prefetch + hidden-slot prewarm
+  on Blink and MSE byte-prefetch on Gecko). The ambient backdrop is hidden only after a video is
+  actually revealed (never while a transition peek is still visible). Short local videos mount a
+  standby element only after first frames + idle (natural-end pause is ignored and the standby is
   not seeked at the boundary). Periodic Climax heartbeats are skipped while a video plays and
   duplicate loop-boundary `playing` heartbeats are suppressed. Opt-in diagnostics:
   `?gmp-debug=1` (or localStorage `gallery-mixed-player-debug=1`) logs frame gaps >1.6x the clip
