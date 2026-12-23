@@ -3,10 +3,13 @@ import json
 import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from urllib.parse import urljoin, urlparse
 
+import requests
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app import __version__
@@ -548,6 +551,106 @@ def download_posts(request: PostListRequest):
     for post in posts:
         counts[post["status"]] = counts.get(post["status"], 0) + 1
     return {"posts": posts, "counts": counts}
+
+
+MEDIA_PROXY_HOSTS = {"media.redgifs.com", "redgifs.com", "v.redd.it"}
+
+
+def media_proxy_allowed(url):
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    if parsed.port not in (None, 80, 443):
+        return False
+    host = parsed.hostname.lower().rstrip(".")
+    return (
+        host in MEDIA_PROXY_HOSTS
+        or host.endswith(".redgifs.com")
+        or host.endswith(".redd.it")
+    )
+
+
+@app.api_route("/api/media-proxy", methods=["GET", "HEAD"])
+def media_proxy(request: Request, url: str = Query(...)):
+    """Same-origin streaming proxy for external placeholder videos (Range aware, host allowlist)."""
+    if not media_proxy_allowed(url):
+        raise HTTPException(status_code=400, detail="Host is not allowed for media proxy")
+    current = url
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
+        "Accept": "*/*",
+        "Accept-Encoding": "identity",
+    }
+    range_header = request.headers.get("range")
+    if range_header:
+        headers["Range"] = range_header
+    if_range = request.headers.get("if-range")
+    if if_range:
+        headers["If-Range"] = if_range
+
+    upstream = None
+    for _ in range(4):
+        try:
+            upstream = requests.request(
+                "GET" if request.method == "GET" else "HEAD",
+                current,
+                headers=headers,
+                timeout=(10, 120),
+                stream=True,
+                allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            raise HTTPException(status_code=502, detail=f"Media upstream failed: {exc}") from None
+        if upstream.status_code in (301, 302, 303, 307, 308):
+            location = upstream.headers.get("Location")
+            upstream.close()
+            if not location:
+                raise HTTPException(status_code=502, detail="Media upstream redirect missing location")
+            current = urljoin(current, location)
+            if not media_proxy_allowed(current):
+                raise HTTPException(status_code=400, detail="Media upstream redirected to a disallowed host")
+            continue
+        break
+    if upstream is None:
+        raise HTTPException(status_code=502, detail="Media upstream unavailable")
+
+    response_headers = {}
+    for name in (
+        "Content-Length",
+        "Content-Range",
+        "Accept-Ranges",
+        "ETag",
+        "Last-Modified",
+    ):
+        value = upstream.headers.get(name)
+        if value:
+            response_headers[name] = value
+    response_headers.setdefault("Accept-Ranges", "bytes")
+    response_headers["Cache-Control"] = "public, max-age=3600"
+    content_type = upstream.headers.get("Content-Type") or "application/octet-stream"
+    status_code = upstream.status_code
+
+    if request.method == "HEAD":
+        upstream.close()
+        return Response(status_code=status_code, headers=response_headers, media_type=content_type)
+
+    def stream_body():
+        try:
+            for chunk in upstream.iter_content(chunk_size=64 * 1024):
+                if chunk:
+                    yield chunk
+        finally:
+            upstream.close()
+
+    return StreamingResponse(
+        stream_body(),
+        status_code=status_code,
+        media_type=content_type,
+        headers=response_headers,
+    )
 
 
 USERSCRIPT_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "userscript", "reddit-stash-agent.user.js")

@@ -38,9 +38,9 @@
     }
     const mp4 = mp4boxLib.createFile();
     const tracks = {};
-    const WARM_LOOPS = 3;
+    const WARM_LOOPS = 1;
     const KEEP_BEHIND_LOOPS = 6;
-    const AHEAD_LOOPS = 4;
+    const AHEAD_LOOPS = 2;
     let tracksExpected = 0;
     let tracksDone = 0;
     let clipDuration = 0;
@@ -157,11 +157,10 @@
         }
         info.base.forEach(function (segBuffer, index) {
           info.queue.push({
-            buffer: patchSegment(
-              segBuffer,
-              loopIndex * info.loopTicks,
-              loopIndex * info.base.length
-            ),
+            buffer:
+              loopIndex === 0
+                ? segBuffer
+                : patchSegment(segBuffer, loopIndex * info.loopTicks, loopIndex * info.base.length),
             loop: loopIndex,
             last: index === info.base.length - 1,
             init: false,
@@ -199,7 +198,8 @@
       session.ready = true;
       trySetDuration();
       onReady();
-      monitor();
+      // Queue the next loop just after playback paints, not on the same frame as the start click.
+      window.setTimeout(monitor, 60);
       session.monitorTimer = setInterval(monitor, 400);
     }
 
@@ -252,7 +252,7 @@
       if (session.cancelled) return;
       const info = tracks[id];
       if (!info) return;
-      info.base.push(segmentBuffer.slice(0));
+      info.base.push(segmentBuffer);
       if (isLast) {
         tracksDone++;
         if (tracksDone >= tracksExpected) beginLoops();
@@ -283,6 +283,18 @@
       return (
         (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) ||
         (window.innerWidth || 0) <= 820
+      );
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function isGeckoBrowser() {
+    try {
+      return (
+        /firefox|iceraven/i.test(navigator.userAgent || "") ||
+        typeof window.mozInnerScreenX !== "undefined" ||
+        (window.CSS && window.CSS.supports && window.CSS.supports("-moz-appearance", "none"))
       );
     } catch (err) {
       return false;
@@ -2029,71 +2041,105 @@
           if (isConstrainedViewport()) clearVideoBlobCache();
           return function () {};
         }
-        // External placeholder videos: fetch the bytes, then either remux into MediaSource
-        // (MP4Box) to avoid Firefox Android's Blob-URL IPC stutter, or fall back to a Blob URL.
-        setVideoLoading(true);
-        controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-        session = { key: media.src, url: null, cancelled: false };
+        const mediaSrc = media.src;
+        session = {
+          key: mediaSrc,
+          url: null,
+          objectUrl: null,
+          cancelled: false,
+          fallbackUsed: false,
+          fetchStarted: false,
+          proxy: false,
+          seamless: false,
+        };
         videoSessionRef.current = session;
-        fetch(media.src, controller ? { signal: controller.signal } : undefined)
-          .then(function (response) {
-            if (!response.ok) throw new Error("HTTP " + response.status);
-            return response.arrayBuffer();
-          })
-          .then(function (buffer) {
-            if (cancelled || session.cancelled) return;
-            const hasMse =
-              typeof window.MediaSource !== "undefined" &&
-              (window.MP4Box || (typeof MP4Box !== "undefined" ? MP4Box : null));
-            if (hasMse) {
-              try {
-                const mediaSource = new window.MediaSource();
-                const url = URL.createObjectURL(mediaSource);
-                session.mediaSource = mediaSource;
-                session.url = url;
-                mediaSource.addEventListener(
-                  "sourceopen",
-                  function () {
-                    if (session.cancelled) return;
-                    session.video = videoRef.current;
-                    startMsePlayback(
-                      session,
-                      buffer,
-                      function () {
-                        if (!session.cancelled) setVideoLoading(false);
-                      },
-                      function (message) {
-                        if (session.cancelled) return;
-                        setVideoError(message);
-                        setVideoLoading(false);
-                      }
-                    );
-                  },
-                  { once: true }
-                );
-                setExternalVideoSrc({ key: media.src, url: url });
-                return;
-              } catch (err) {
-                if (session.url) {
-                  try {
-                    URL.revokeObjectURL(session.url);
-                  } catch (e) {}
-                  session.url = null;
+
+        function startFetchMse() {
+          if (cancelled || session.cancelled || session.fetchStarted) return;
+          session.fetchStarted = true;
+          session.proxy = false;
+          session.seamless = false;
+          session.url = null;
+          setVideoError(null);
+          setVideoLoading(true);
+          controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+          fetch(mediaSrc, controller ? { signal: controller.signal } : undefined)
+            .then(function (response) {
+              if (!response.ok) throw new Error("HTTP " + response.status);
+              return response.arrayBuffer();
+            })
+            .then(function (buffer) {
+              if (cancelled || session.cancelled) return;
+              const hasMse =
+                typeof window.MediaSource !== "undefined" &&
+                (window.MP4Box || (typeof MP4Box !== "undefined" ? MP4Box : null));
+              if (hasMse) {
+                try {
+                  const mediaSource = new window.MediaSource();
+                  const url = URL.createObjectURL(mediaSource);
+                  session.mediaSource = mediaSource;
+                  session.url = url;
+                  session.objectUrl = url;
+                  mediaSource.addEventListener(
+                    "sourceopen",
+                    function () {
+                      if (session.cancelled) return;
+                      session.video = videoRef.current;
+                      startMsePlayback(
+                        session,
+                        buffer,
+                        function () {
+                          if (!session.cancelled) setVideoLoading(false);
+                        },
+                        function (message) {
+                          if (session.cancelled) return;
+                          setVideoError(message);
+                          setVideoLoading(false);
+                        }
+                      );
+                    },
+                    { once: true }
+                  );
+                  setExternalVideoSrc({ key: mediaSrc, url: url });
+                  return;
+                } catch (err) {
+                  if (session.objectUrl) {
+                    try {
+                      URL.revokeObjectURL(session.objectUrl);
+                    } catch (e) {}
+                    session.objectUrl = null;
+                    session.url = null;
+                  }
                 }
               }
-            }
-            const blobUrl = URL.createObjectURL(new Blob([buffer], { type: "video/mp4" }));
-            session.url = blobUrl;
-            session.seamless = false;
-            setExternalVideoSrc({ key: media.src, url: blobUrl });
-            setVideoLoading(false);
-          })
-          .catch(function (err) {
-            if (cancelled || session.cancelled) return;
-            if (err && err.name === "AbortError") return;
-            setVideoError(errorMessage(err));
-            setVideoLoading(false);
-          });
+              const blobUrl = URL.createObjectURL(new Blob([buffer], { type: "video/mp4" }));
+              session.url = blobUrl;
+              session.objectUrl = blobUrl;
+              session.seamless = false;
+              setExternalVideoSrc({ key: mediaSrc, url: blobUrl });
+              setVideoLoading(false);
+            })
+            .catch(function (err) {
+              if (cancelled || session.cancelled) return;
+              if (err && err.name === "AbortError") return;
+              setVideoError(errorMessage(err));
+              setVideoLoading(false);
+            });
+        }
+
+        // Firefox/Gecko (IceRaven) plays a native same-origin stream smoothly and starts
+        // instantly; Chrome uses the seamless MSE timeline below.
+        if (isGeckoBrowser()) {
+          const proxyUrl = "/gmp-proxy?url=" + encodeURIComponent(mediaSrc);
+          session.proxy = true;
+          session.url = proxyUrl;
+          session.fallback = startFetchMse;
+          setExternalVideoSrc({ key: mediaSrc, url: proxyUrl });
+          setVideoLoading(false);
+        } else {
+          startFetchMse();
+        }
+
         return function () {
           cancelled = true;
           session.cancelled = true;
@@ -2111,9 +2157,9 @@
               session.mp4.stop();
             } catch (err) {}
           }
-          if (session.url) {
+          if (session.objectUrl) {
             try {
-              URL.revokeObjectURL(session.url);
+              URL.revokeObjectURL(session.objectUrl);
             } catch (err) {}
           }
           if (videoSessionRef.current === session) videoSessionRef.current = null;
@@ -2558,7 +2604,19 @@
                         }
                       },
                       onError: function () {
-                        if (media.external) setVideoError("video playback failed");
+                        if (!media.external) return;
+                        const activeSession = videoSessionRef.current;
+                        if (
+                          activeSession &&
+                          activeSession.proxy &&
+                          activeSession.fallback &&
+                          !activeSession.fallbackUsed
+                        ) {
+                          activeSession.fallbackUsed = true;
+                          activeSession.fallback();
+                          return;
+                        }
+                        setVideoError("video playback failed");
                       },
                     }),
             needsPlayClick &&
