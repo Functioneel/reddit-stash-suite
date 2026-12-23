@@ -28,6 +28,17 @@
     });
   }
 
+  function isConstrainedViewport() {
+    try {
+      return (
+        (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) ||
+        (window.innerWidth || 0) <= 820
+      );
+    } catch (err) {
+      return false;
+    }
+  }
+
   async function runPluginOperation(pluginId, args) {
     const data = await graphql(
       "mutation($pluginId: ID!, $args: Map) { runPluginOperation(plugin_id: $pluginId, args: $args) }",
@@ -265,7 +276,8 @@
   function placeholderSceneMap(gallery) {
     const map = {};
     for (const scene of (gallery && gallery.scenes) || []) {
-      const hasFile = (scene.files || []).length > 0 || !!(scene.paths && scene.paths.stream);
+      // Stash returns a paths.stream URL even for fileless scenes; only files prove real media.
+      const hasFile = (scene.files || []).length > 0;
       if (hasFile) continue;
       for (const url of scene.urls || []) {
         if (url) map[url] = String(scene.id);
@@ -548,8 +560,18 @@
     const imageCacheRef = React.useRef(new Map());
     const galleryMediaCacheRef = React.useRef(new Map());
     const preloadLimitRef = React.useRef(6);
-    preloadLimitRef.current = Math.max(6, preloadCount + 4);
+    preloadLimitRef.current = isConstrainedViewport() ? 2 : Math.max(6, preloadCount + 4);
     const VIDEO_FETCH_CONCURRENCY = 4;
+
+    const clearVideoBlobCache = React.useCallback(function () {
+      for (const url of videoBlobCacheRef.current.values()) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch (err) {}
+      }
+      videoBlobCacheRef.current.clear();
+      activeBlobSrcRef.current = null;
+    }, []);
 
     const loadGalleryMediaCached = React.useCallback(function (galleryId, consume) {
       const key = String(galleryId);
@@ -1261,20 +1283,34 @@
       const node = slideRef.current;
       if (!node) return;
       if (node._gmpWillChangeTimer) clearTimeout(node._gmpWillChangeTimer);
+      if (x === 0 && y === 0) {
+        if (animate) {
+          node.style.transition = "transform 220ms cubic-bezier(0.22, 0.61, 0.36, 1), opacity 180ms ease";
+          node.style.transform = "translate3d(0px,0px,0)";
+          node.style.opacity = opacity == null ? "1" : String(opacity);
+          node.style.willChange = "transform, opacity";
+          node._gmpWillChangeTimer = setTimeout(function () {
+            node.style.transition = "none";
+            node.style.transform = "";
+            node.style.opacity = "";
+            node.style.willChange = "";
+          }, 240);
+        } else {
+          // At rest, leave NO transform/opacity on the video's ancestor: a persistent
+          // translate3d layer forces Gecko/Android to composite video frames and stutters.
+          node.style.transition = "none";
+          node.style.transform = "";
+          node.style.opacity = "";
+          node.style.willChange = "";
+        }
+        return;
+      }
       node.style.transition = animate
         ? "transform 220ms cubic-bezier(0.22, 0.61, 0.36, 1), opacity 180ms ease"
         : "none";
       node.style.transform = "translate3d(" + x + "px," + y + "px,0)";
       node.style.opacity = opacity == null ? "1" : String(opacity);
-      if (x !== 0 || y !== 0) {
-        node.style.willChange = "transform, opacity";
-      } else if (animate) {
-        node._gmpWillChangeTimer = setTimeout(function () {
-          node.style.willChange = "";
-        }, 240);
-      } else {
-        node.style.willChange = "";
-      }
+      node.style.willChange = "transform, opacity";
     }, []);
 
     React.useEffect(
@@ -1504,9 +1540,14 @@
       function () {
         if (!galleries.length || !preloadCount) return undefined;
         let cancelled = false;
-        const constrained =
-          (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) ||
-          (window.innerWidth || 0) <= 820;
+        const constrained = isConstrainedViewport();
+        const currentItem = items[itemIndex] || null;
+        if (constrained && currentItem && currentItem.type === "video") {
+          // Keep phone CPU/network/memory entirely free while a video is playing.
+          imageCacheRef.current.clear();
+          return undefined;
+        }
+        const imageCacheLimit = constrained ? 3 : 200;
         function preloadItem(item, allowImages, allowVideos) {
           if (!item) return;
           if (item.type === "image") {
@@ -1516,7 +1557,7 @@
             image.decoding = "async";
             image.src = item.src;
             imageCacheRef.current.set(item.src, image);
-            while (imageCacheRef.current.size > 200) {
+            while (imageCacheRef.current.size > imageCacheLimit) {
               const oldestKey = imageCacheRef.current.keys().next().value;
               imageCacheRef.current.delete(oldestKey);
             }
@@ -1573,10 +1614,12 @@
         setNeedsPlayClick(false);
         if (!media || media.type !== "video") {
           activeBlobSrcRef.current = null;
+          if (isConstrainedViewport()) clearVideoBlobCache();
           return function () {};
         }
         if (!media.external) {
           activeBlobSrcRef.current = null;
+          if (isConstrainedViewport()) clearVideoBlobCache();
           return function () {};
         }
         // External placeholder videos (v.redd.it etc.) are fetched as a blob because Stash's CSP
@@ -1606,7 +1649,7 @@
           cancelled = true;
         };
       },
-      [media, itemIndex, galleryIndex, requestVideoBlob]
+      [media, itemIndex, galleryIndex, requestVideoBlob, clearVideoBlobCache]
     );
 
     React.useEffect(
@@ -1629,21 +1672,6 @@
             }
           });
         }
-        const guardLoop = function () {
-          const duration = video.duration;
-          if (!duration || !isFinite(duration) || duration <= 0.5) return;
-          if (video.currentTime >= duration - 0.12 && !video.paused) {
-            // Loop slightly before the end while still playing: avoids mobile autoplay
-            // restrictions after an `ended` event and the gap some browsers add.
-            try {
-              video.currentTime = 0;
-            } catch (err) {}
-          }
-        };
-        video.addEventListener("timeupdate", guardLoop);
-        return function () {
-          video.removeEventListener("timeupdate", guardLoop);
-        };
       },
       [media, videoSrc, itemIndex, galleryIndex]
     );
