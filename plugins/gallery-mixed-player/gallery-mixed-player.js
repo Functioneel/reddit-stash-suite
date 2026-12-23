@@ -492,7 +492,7 @@
               url &&
               String(url).indexOf("/graphql") !== -1 &&
               method === "POST" &&
-              /"(sceneAddO|imageIncrementO)"/.test(body)
+              /\b(sceneAddO|imageIncrementO)\b/.test(body)
             ) {
               promise.then(
                 function () {
