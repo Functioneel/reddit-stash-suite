@@ -19,21 +19,78 @@ def is_video_media_url(url):
     return bool(url and VIDEO_MEDIA_PATTERN.search(str(url)))
 
 
+COMPANION_MARKER = "#stash-image-"
+
+
+def companion_scene_marker(image_id):
+    return f"{COMPANION_MARKER}{image_id}"
+
+
+def is_companion_scene(scene):
+    return any(COMPANION_MARKER in str(url or "") for url in (scene or {}).get("urls") or [])
+
+
 def placeholder_scene_ids(gallery):
     """Fileless scenes linked to a gallery (created for external placeholder videos)."""
     return {
         str(scene["id"])
         for scene in (gallery or {}).get("scenes") or []
-        if not (scene.get("files") or []) and scene.get("urls")
+        if not (scene.get("files") or []) and scene.get("urls") and not is_companion_scene(scene)
     }
 
 
-def update_gallery_scenes_after_download(stash, gallery, gallery_id, real_scene_ids):
-    """Link real scenes and remove/destroy external placeholder fileless scenes from a gallery."""
+def companion_scene_map(gallery):
+    """Stash image ID -> fileless Climax companion scene ID."""
+    result = {}
+    for scene in (gallery or {}).get("scenes") or []:
+        if scene.get("files"):
+            continue
+        for url in scene.get("urls") or []:
+            match = re.search(r"#stash-image-(\d+)", str(url or ""))
+            if match:
+                result[match.group(1)] = str(scene["id"])
+    return result
+
+
+def ensure_companion_scenes(stash, gallery, post_title, post_url, image_ids):
+    """Create fileless companion scenes (for Climax O tracking) for downloaded images."""
+    existing = companion_scene_map(gallery)
+    ids = []
+    added = []
+    ordered_ids = sorted(
+        {str(image_id) for image_id in image_ids},
+        key=lambda value: (0, int(value)) if value.isdigit() else (1, value),
+    )
+    for index, key in enumerate(ordered_ids, start=1):
+        if key in existing:
+            ids.append(existing[key])
+            continue
+        marker = companion_scene_marker(key)
+        base_url = (post_url or "https://www.reddit.com/").split("#", 1)[0]
+        title = f"{post_title or 'Reddit image'} (image {index})"
+        try:
+            scene_id = stash.create_fileless_scene(title, [base_url + marker])
+            existing[key] = scene_id
+            ids.append(scene_id)
+            added.append(scene_id)
+        except StashError as exc:
+            print(f"Could not create Climax companion scene for image {key}: {exc}")
+    if added and gallery and gallery.get("id") is not None:
+        # Link immediately so a later failure/retry cannot create duplicate companion scenes.
+        existing_ids = {str(scene.get("id")) for scene in gallery.get("scenes") or [] if scene.get("id") is not None}
+        try:
+            stash.set_gallery_scene_ids(gallery["id"], existing_ids | set(added))
+        except StashError as exc:
+            print(f"Could not link companion scenes to gallery {gallery['id']}: {exc}")
+    return ids
+
+
+def update_gallery_scenes_after_download(stash, gallery, gallery_id, real_scene_ids, extra_scene_ids=None):
+    """Link real scenes (and image companions) and remove external placeholder fileless scenes."""
     existing = (gallery or {}).get("scenes") or []
     placeholders = placeholder_scene_ids(gallery)
     real_existing = {str(scene["id"]) for scene in existing if str(scene["id"]) not in placeholders}
-    wanted = real_existing | {str(scene_id) for scene_id in real_scene_ids}
+    wanted = real_existing | {str(scene_id) for scene_id in real_scene_ids} | {str(s) for s in extra_scene_ids or []}
     existing_ids = {str(scene["id"]) for scene in existing}
     if wanted != existing_ids:
         try:

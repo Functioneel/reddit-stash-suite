@@ -307,6 +307,14 @@
     ]);
 
     const gallery = galleryData.findGallery || {};
+    const imageCompanions = {};
+    for (const scene of gallery.scenes || []) {
+      if ((scene.files || []).length > 0) continue;
+      for (const url of scene.urls || []) {
+        const match = String(url || "").match(/#stash-image-(\d+)/);
+        if (match) imageCompanions[match[1]] = String(scene.id);
+      }
+    }
     const images = ((imagesData.findImages && imagesData.findImages.images) || [])
       .slice()
       .sort(compareImages)
@@ -316,6 +324,7 @@
         id: String(image.id),
         stashId: String(image.id),
         stashType: "image",
+        climaxSceneId: imageCompanions[String(image.id)] || null,
         title: image.title || "Image #" + image.id,
         src: image.paths && image.paths.image,
         thumb: image.paths && image.paths.thumbnail,
@@ -906,9 +915,11 @@
           setActionError(null);
           try {
             const value = await incrementItemO(media);
-            if (media.stashType === "scene") sendClimaxOEvent(media.stashId, Date.now());
+            const climaxSceneId =
+              media.stashType === "scene" ? media.stashId : media.climaxSceneId || null;
+            const sent = !!sendClimaxOEvent(climaxSceneId, Date.now());
             updateItem(itemIndex, { o_counter: value });
-            if (media.stashType === "scene") await sleep(700);
+            if (sent) await sleep(700);
             await stopClimaxSession();
           } catch (err) {
             setActionError(errorMessage(err));
@@ -927,7 +938,9 @@
           const target = refreshed.items[targetIndex];
           if (!target || !target.stashId) throw new Error("Downloaded media not found in gallery");
           const value = await incrementItemO(target);
-          if (target.stashType === "scene") sendClimaxOEvent(target.stashId, Date.now());
+          const climaxSceneId =
+            target.stashType === "scene" ? target.stashId : target.climaxSceneId || null;
+          const sent = !!sendClimaxOEvent(climaxSceneId, Date.now());
           const updatedItems = refreshed.items.map(function (item, index) {
             return index === targetIndex ? Object.assign({}, item, { o_counter: value }) : item;
           });
@@ -935,7 +948,7 @@
           setItems(updatedItems);
           setItemIndex(targetIndex);
           setDownloadMessage("Downloaded and O +1");
-          if (target.stashType === "scene") await sleep(700);
+          if (sent) await sleep(700);
           await stopClimaxSession();
         } catch (err) {
           setActionError(errorMessage(err));

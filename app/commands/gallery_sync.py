@@ -2,7 +2,7 @@ from collections import defaultdict
 
 from app.commands.download_post import post_photographer
 from app.commands.import_reddit import media_kind
-from app.commands.placeholders import placeholder_scene_ids, update_gallery_scenes_after_download
+from app.commands.placeholders import ensure_companion_scenes, placeholder_scene_ids, update_gallery_scenes_after_download
 from app.database.database import SessionLocal
 from app.database.models import DownloadedFile, RedditSource
 from app.stash.client import StashClient, StashError
@@ -105,18 +105,22 @@ def run(config):
                     gallery_images[gallery_id].update(missing)
                 images_added += len(missing)
 
+            companion_ids = []
+            if gallery_id and not dry_run and image_ids:
+                companion_ids = ensure_companion_scenes(stash, gallery, title, post.url, image_ids)
+
             placeholders = placeholder_scene_ids(gallery)
-            if gallery_id and not dry_run and (scene_ids or placeholders):
+            if gallery_id and not dry_run and (scene_ids or placeholders or companion_ids):
                 try:
                     existing_scenes = {str(s["id"]) for s in (gallery or {}).get("scenes") or []}
                     if set(scene_ids) - existing_scenes:
                         scenes_added += 1
-                    update_gallery_scenes_after_download(stash, gallery, gallery_id, scene_ids)
+                    update_gallery_scenes_after_download(stash, gallery, gallery_id, scene_ids, companion_ids)
                     if gallery is not None:
                         real_existing = existing_scenes - placeholders
                         gallery["scenes"] = [
                             {"id": sid, "files": [{"id": "kept"}], "urls": []}
-                            for sid in sorted(real_existing | set(scene_ids))
+                            for sid in sorted(real_existing | set(scene_ids) | set(companion_ids))
                         ]
                 except Exception as error:
                     print(f"Failed to update scenes of gallery {gallery_id}: {error}")

@@ -9,7 +9,7 @@ them.
 import os
 from datetime import datetime
 
-from app.commands.placeholders import placeholder_scene_ids
+from app.commands.placeholders import is_companion_scene, placeholder_scene_ids
 from app.database.database import SessionLocal
 from app.database.models import DownloadedFile, RedditPost
 from app.runtime import ui_settings
@@ -80,6 +80,15 @@ def _delete_post_media(stash, files, root):
 
     for gallery_id in galleries:
         try:
+            gallery_scenes = stash.get_gallery_scenes(gallery_id) or []
+            for scene in gallery_scenes:
+                # Delete agent-created fileless placeholder / Climax companion scenes.
+                if not (scene.get("files") or []) and scene.get("urls"):
+                    try:
+                        stash.destroy_scene(scene["id"], delete_file=False)
+                    except StashError as exc:
+                        ok = False
+                        print(f"Retention: could not delete fileless scene {scene['id']}: {exc}")
             stash.destroy_gallery(gallery_id)
         except StashError as exc:
             ok = False

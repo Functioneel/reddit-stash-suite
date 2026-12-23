@@ -257,6 +257,14 @@ class StashClient:
             {"input": {"id": str(gallery_id), "scene_ids": sorted({str(scene_id) for scene_id in scene_ids})}},
         )
 
+    def get_gallery_scenes(self, gallery_id):
+        data = self.query(
+            "query($id: ID!) { findGallery(id: $id) { id scenes { id title urls files { id } } } }",
+            {"id": str(gallery_id)},
+        )
+        gallery = data.get("findGallery")
+        return None if gallery is None else gallery.get("scenes") or []
+
     def get_gallery_scene_ids(self, gallery_id):
         data = self.query(
             "query($id: ID!) { findGallery(id: $id) { id scenes { id } } }",

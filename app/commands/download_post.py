@@ -21,7 +21,7 @@ from app.commands.download import (
     short_error,
 )
 from app.commands.import_reddit import import_files, media_kind
-from app.commands.placeholders import update_gallery_scenes_after_download
+from app.commands.placeholders import ensure_companion_scenes, update_gallery_scenes_after_download
 from app.database.database import SessionLocal
 from app.database.models import DownloadedFile, RedditPost, RedditSource
 from app.providers.reddit.rss import login_cookie_status
@@ -367,12 +367,15 @@ def sync_gallery(stash, db, post, files, performer_id):
         gallery_id = str(gallery["id"])
     else:
         gallery_id = str(stash.create_gallery(title, post.url))
+        gallery = {"id": gallery_id, "title": title, "urls": [post.url], "performers": [], "tags": [], "scenes": []}
         print(f"Created gallery {gallery_id}: {title}")
 
+    companion_ids = []
     if image_ids:
         stash.add_gallery_images(gallery_id, image_ids)
-    # Link real video scenes and remove/destroy external placeholder fileless scenes.
-    update_gallery_scenes_after_download(stash, gallery, gallery_id, scene_ids)
+        companion_ids = ensure_companion_scenes(stash, gallery, title, post.url, image_ids)
+    # Link real video scenes + image companions and remove/destroy external placeholder scenes.
+    update_gallery_scenes_after_download(stash, gallery, gallery_id, scene_ids, companion_ids)
 
     linked = {str(p["id"]) for p in (gallery or {}).get("performers") or []}
     if performer_id and performer_id not in linked:
