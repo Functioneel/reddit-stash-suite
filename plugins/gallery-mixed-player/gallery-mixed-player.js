@@ -1399,12 +1399,60 @@
 
     const toggleFullscreen = React.useCallback(function () {
       const node = containerRef.current;
-      if (!node) return;
-      if (document.fullscreenElement) {
-        document.exitFullscreen();
-      } else if (node.requestFullscreen) {
-        node.requestFullscreen().catch(function () {});
+      const doc = document;
+      const fullscreenElement =
+        doc.fullscreenElement ||
+        doc.webkitFullscreenElement ||
+        doc.mozFullScreenElement ||
+        doc.msFullscreenElement;
+      if (fullscreenElement || doc.webkitIsFullScreen) {
+        const exit =
+          doc.exitFullscreen ||
+          doc.webkitExitFullscreen ||
+          doc.mozCancelFullScreen ||
+          doc.msExitFullscreen;
+        if (exit) {
+          try {
+            const result = exit.call(doc);
+            if (result && result.catch) result.catch(function () {});
+          } catch (err) {}
+        }
+        return;
       }
+      const video = videoRef.current;
+      const enterVideoFullscreen = function () {
+        if (!video) return false;
+        try {
+          if (video.webkitEnterFullscreen) {
+            video.webkitEnterFullscreen();
+            return true;
+          }
+          if (video.requestFullscreen) {
+            const result = video.requestFullscreen();
+            if (result && result.catch) result.catch(function () {});
+            return true;
+          }
+        } catch (err) {}
+        return false;
+      };
+      const request =
+        node &&
+        (node.requestFullscreen ||
+          node.webkitRequestFullscreen ||
+          node.mozRequestFullScreen ||
+          node.msRequestFullscreen);
+      if (request) {
+        try {
+          const result = request.call(node);
+          if (result && result.catch) {
+            result.catch(function () {
+              enterVideoFullscreen();
+            });
+          }
+          return;
+        } catch (err) {}
+      }
+      enterVideoFullscreen();
     }, []);
 
     const goToStart = React.useCallback(
@@ -1520,6 +1568,7 @@
         const video = videoRef.current;
         if (!media || media.type !== "video" || !video || !videoSrc) return;
         video.loop = true;
+        video.setAttribute("loop", "");
         video.muted = false;
         video.load();
         const promise = video.play();
@@ -1676,7 +1725,10 @@
                     ? "Increase O Count by 1 (O)"
                     : "Download this post, refresh the gallery and increase O Count (O)",
               },
-              "O +1" + (media && media.o_counter ? " (" + media.o_counter + ")" : "")
+              "O +1",
+              media && media.o_counter
+                ? h("span", { className: "gallery-mixed-player-o-count" }, " (" + media.o_counter + ")")
+                : null
             ),
             h(
               Button,
@@ -1692,6 +1744,17 @@
                     : "Toggle Favorite tag on this gallery now; copied to media when downloaded (R)",
               },
               favorite ? "★ Fav" : "☆ Fav"
+            ),
+            h(
+              Button,
+              {
+                size: "sm",
+                variant: "secondary",
+                className: "gallery-mixed-player-btn-fullscreen",
+                onClick: toggleFullscreen,
+                title: "Fullscreen (F)",
+              },
+              "Full"
             ),
             h(
               Button,
@@ -1787,17 +1850,6 @@
               },
               media && media.stashId ? "Open in Stash" : "Open source"
             ),
-            h(
-              Button,
-              {
-                size: "sm",
-                variant: "secondary",
-                className: "gallery-mixed-player-desktop-only",
-                onClick: toggleFullscreen,
-                title: "Fullscreen (F)",
-              },
-              "Fullscreen"
-            ),
             h(Button, { size: "sm", variant: "danger", onClick: exit, title: "Exit (Esc)" }, "Exit"),
             downloadMessage
               ? h("span", { className: "gallery-mixed-player-download-msg text-success small ml-1" }, downloadMessage)
@@ -1884,8 +1936,26 @@
                       onPause: function () {
                         sendClimaxHeartbeat("paused");
                       },
-                      onEnded: function () {
-                        sendClimaxHeartbeat("paused");
+                      onEnded: function (event) {
+                        // Some mobile browsers ignore the loop attribute; force an immediate replay.
+                        const video = (event && event.currentTarget) || videoRef.current;
+                        if (!video) return;
+                        try {
+                          video.currentTime = 0;
+                        } catch (err) {}
+                        const promise = video.play();
+                        if (promise && promise.then) {
+                          promise
+                            .then(function () {
+                              sendClimaxHeartbeat("playing");
+                            })
+                            .catch(function (err) {
+                              if (err && err.name === "NotAllowedError") setNeedsPlayClick(true);
+                              sendClimaxHeartbeat("paused");
+                            });
+                        } else {
+                          sendClimaxHeartbeat("playing");
+                        }
                       },
                       onError: function () {
                         if (media.external) setVideoError("video playback failed");
