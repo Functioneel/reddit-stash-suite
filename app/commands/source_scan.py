@@ -157,13 +157,15 @@ def _media_urls(data):
 
 def _listing_endpoint(source_type, source_name):
     if source_type == "user":
-        return f"https://www.reddit.com/user/{source_name}/.json"
+        # Reddit ignores ?sort=new on profile listings; /new.json is the reliable newest listing.
+        return f"https://www.reddit.com/user/{source_name}/new.json"
     if source_type == "subreddit":
         return f"https://www.reddit.com/r/{source_name}/.json"
     if source_type == "multireddit":
         owner, _, multi = (source_name or "").partition("/")
         if owner and multi:
-            return f"https://www.reddit.com/user/{owner}/m/{multi}/.json"
+            # Multireddit .json ignores ?sort=new and returns hot; use the explicit /new.json path.
+            return f"https://www.reddit.com/user/{owner}/m/{multi}/new.json"
     return None
 
 
