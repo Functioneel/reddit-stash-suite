@@ -312,6 +312,13 @@ Job:
 - **Download jobs** live in a small SQLite database (`post-downloads.db`, legacy
   `post-downloads.json` migrated automatically) with append-only log rows, instead of rewriting one
   JSON file for every printed line.
+- **External video media cache.** Gallery Mixed Player asks the agent to prefetch next/previous
+  webm/mp4 placeholders (`/gmp-proxy?url=...&prefetch=1`) into a bounded on-disk LRU cache
+  (`MEDIA_CACHE_MB`, default 1024). Cached clips are remuxed faststart if needed and served to the
+  browser either by the agent with HTTP Range or, with `MEDIA_CACHE_STATIC_PREFIX=/gmp-cache/`,
+  directly by nginx `sendfile`/Range; the proxy first redirects to that static path. A normal
+  uncached full GET tees into the cache, and Gecko MSE startup warms only one loop before playback
+  (remaining loops are appended while playing).
 - **Plugin page / player.** The page polls one `/api/dashboard` operation, slows down when idle and
   pauses while the tab is hidden. The Python plugin reuses a keep-alive HTTP connection to the agent
   and skips agent settings for Climax-only operations. Gallery Mixed Player fetches a gallery and its

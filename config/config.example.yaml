@@ -36,6 +36,13 @@ agent:
   # Can also be set with DOWNLOAD_WORKERS in .env.
   download_workers: 6
 
+media_cache:
+  # Bounded on-disk cache for external placeholder videos prefetched by the player.
+  max_mb: 1024
+  workers: 2
+  # Optional same-origin static prefix served by nginx (sendfile/Range), e.g. /gmp-cache/.
+  static_prefix: ""
+
 retention:
   # Keep the newest N downloaded Reddit posts. Older posts are deleted from Stash and disk,
   # except posts with a Stash scene/image O Count of at least keep_ocount. 0 disables pruning.

@@ -153,6 +153,14 @@ def test_gallery_mixed_player_mobile_navigation_guards_present():
     assert "const playPromise = video.play();" in text
     assert "revealRaf1 = requestAnimationFrame(function () {" in text
     assert "revealRaf2 = requestAnimationFrame(revealCurrent);" in text
+    # Server-side cache prefetch + cached static Range fast path + faster MSE warmup.
+    assert "function proxyMediaUrl(src)" in text
+    assert "function requestServerPrefetch(src)" in text
+    assert 'proxyMediaUrl(src) + "&prefetch=1"' in text
+    assert 'proxyMediaUrl(src) + "&wait=1"' in text
+    assert 'proxyMediaUrl(item.src) + "&wait=1"' in text
+    assert "fetch(mediaFetchUrl(mediaSrc)" in text
+    assert "const WARM_LOOPS = 1;" in text
     # More panel overlay + hidden third-party floaters + safe area caption.
     assert ".gallery-mixed-player-backdrop {" in css
     assert "filter: blur(" not in css and "filter: brightness(" not in css

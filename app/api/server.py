@@ -9,7 +9,7 @@ import requests
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app import __version__
@@ -18,6 +18,7 @@ from app.database.database import SessionLocal
 from app.database.models import RedditSource
 from app.providers.reddit.rss import CookieError, login_cookie_status, parse_cookie_export, save_cookies
 from app.reddit.parser import parse_post_url, parse_source_input
+from app.runtime import media_cache as media_cache_module
 from app.runtime import post_downloads, runner, ui_settings
 from app.runtime.sync_state import read_status, write_status
 from app.settings import DATA_DIR, load_config
@@ -32,6 +33,14 @@ OVERDUE_RUN_DELAY = timedelta(minutes=1)
 
 config = load_config()
 scheduler = BackgroundScheduler(timezone="UTC")
+_media_cache = None
+
+
+def get_media_cache():
+    global _media_cache
+    if _media_cache is None:
+        _media_cache = media_cache_module.make_media_cache(config)
+    return _media_cache
 
 
 # POST /api/download with wait=true returns 202 with the running job after this long.
@@ -579,11 +588,106 @@ def media_proxy_allowed(url):
     return host in MEDIA_PROXY_HOSTS or host.endswith(".redgifs.com") or host.endswith(".redd.it")
 
 
+MEDIA_CONTENT_TYPES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+}
+
+
+def _cached_file_response(request: Request, path: str):
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        raise HTTPException(status_code=502, detail="Cached media unavailable") from None
+    content_type = MEDIA_CONTENT_TYPES.get(os.path.splitext(path)[1].lower(), "application/octet-stream")
+    range_header = request.headers.get("range")
+    start = 0
+    end = size - 1
+    status_code = 200
+    headers = {"Accept-Ranges": "bytes", "Cache-Control": "public, max-age=3600"}
+    if range_header:
+        match = range_header.strip()
+        if not match.startswith("bytes=") or "," in match:
+            raise HTTPException(status_code=416, detail="Invalid Range header")
+        spec = match[len("bytes=") :].strip()
+        first, _, last = spec.partition("-")
+        try:
+            if first == "":
+                suffix = int(last)
+                if suffix <= 0:
+                    raise ValueError
+                start = max(0, size - suffix)
+            else:
+                start = int(first)
+                end = int(last) if last else size - 1
+            if start < 0 or start >= size or end < start:
+                raise ValueError
+            end = min(end, size - 1)
+        except ValueError:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+        status_code = 206
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    headers["Content-Length"] = str(max(0, end - start + 1))
+    if request.method == "HEAD":
+        return Response(status_code=status_code, headers=headers, media_type=content_type)
+
+    file_handle = open(path, "rb")
+    file_handle.seek(start)
+
+    def file_body():
+        remaining = end - start + 1
+        try:
+            while remaining > 0:
+                chunk = file_handle.read(min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+        finally:
+            file_handle.close()
+
+    return StreamingResponse(file_body(), status_code=status_code, media_type=content_type, headers=headers)
+
+
+@app.get("/api/media-cache/status", dependencies=api)
+def media_cache_status():
+    return get_media_cache().stats()
+
+
+def _serve_cached_media(request: Request, url: str, cache, cached_path: str):
+    static_prefix = str((config.get("media_cache") or {}).get("static_prefix") or "").strip()
+    if static_prefix:
+        location = static_prefix.rstrip("/") + "/" + cache.filename_for(url)
+        return Response(status_code=302, headers={"Location": location, "Cache-Control": "no-store"})
+    return _cached_file_response(request, cached_path)
+
+
 @app.api_route("/api/media-proxy", methods=["GET", "HEAD"])
-def media_proxy(request: Request, url: str = Query(...)):
-    """Same-origin streaming proxy for external placeholder videos (Range aware, host allowlist)."""
+def media_proxy(
+    request: Request,
+    url: str = Query(...),
+    prefetch: int = Query(default=0),
+    wait: int = Query(default=0),
+):
+    """Range-aware cache/proxy for external placeholder videos (host allowlisted)."""
     if not media_proxy_allowed(url):
         raise HTTPException(status_code=400, detail="Host is not allowed for media proxy")
+    cache = get_media_cache()
+    if prefetch or wait:
+        result = cache.prefetch(url)
+        if prefetch and not wait:
+            return JSONResponse(status_code=202 if result.get("queued") else 200, content=result)
+        cached_path = cache.wait_for_pending(url, timeout=30.0)
+        if cached_path:
+            return _serve_cached_media(request, url, cache, cached_path)
+        # Prefetch failed or timed out: fall through to a direct upstream stream.
+
+    cached_path = cache.get_path(url)
+    if cached_path:
+        return _serve_cached_media(request, url, cache, cached_path)
+
     current = url
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
@@ -643,13 +747,58 @@ def media_proxy(request: Request, url: str = Query(...)):
         upstream.close()
         return Response(status_code=status_code, headers=response_headers, media_type=content_type)
 
+    tee_handle = None
+    tee_path = None
+    if not range_header and status_code == 200:
+        try:
+            tee_handle, tee_path = cache.open_temp()
+        except OSError:
+            tee_handle = tee_path = None
+
     def stream_body():
+        nonlocal tee_handle, tee_path
         try:
             for chunk in upstream.iter_content(chunk_size=64 * 1024):
-                if chunk:
-                    yield chunk
+                if not chunk:
+                    continue
+                if tee_handle is not None:
+                    try:
+                        tee_handle.write(chunk)
+                    except OSError:
+                        try:
+                            tee_handle.close()
+                        except OSError:
+                            pass
+                        tee_handle = None
+                        if tee_path:
+                            try:
+                                os.remove(tee_path)
+                            except OSError:
+                                pass
+                            tee_path = None
+                yield chunk
+            if tee_handle is not None:
+                try:
+                    tee_handle.close()
+                    if tee_path:
+                        cache.commit_temp(url, tee_path)
+                except OSError:
+                    pass
+                finally:
+                    tee_handle = None
+                    tee_path = None
         finally:
             upstream.close()
+            if tee_handle is not None:
+                try:
+                    tee_handle.close()
+                except OSError:
+                    pass
+            if tee_path:
+                try:
+                    os.remove(tee_path)
+                except OSError:
+                    pass
 
     return StreamingResponse(
         stream_body(),

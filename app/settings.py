@@ -36,6 +36,11 @@ DEFAULTS = {
         # How many single-post / bulk downloads run at the same time.
         "download_workers": 6,
     },
+    "media_cache": {
+        "max_mb": 1024,
+        "workers": 2,
+        "static_prefix": "",
+    },
     "retention": {
         # Keep the newest N downloaded Reddit posts; older ones are deleted unless marked
         # with an o_counter >= keep_ocount on one of their Stash scenes/images. 0 disables pruning.
@@ -54,6 +59,9 @@ ENV_OVERRIDES = {
     "DATABASE_PATH": ("database", "path"),
     "REDDIT_COOKIES": ("reddit", "cookies"),
     "DOWNLOAD_WORKERS": ("agent", "download_workers"),
+    "MEDIA_CACHE_MB": ("media_cache", "max_mb"),
+    "MEDIA_CACHE_WORKERS": ("media_cache", "workers"),
+    "MEDIA_CACHE_STATIC_PREFIX": ("media_cache", "static_prefix"),
 }
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
@@ -93,4 +101,13 @@ def load_config(path=None):
     except (TypeError, ValueError):
         workers = 6
     config.setdefault("agent", {})["download_workers"] = max(1, min(workers, 8))
+    cache = config.setdefault("media_cache", {})
+    for key, default in (("max_mb", 1024), ("workers", 2)):
+        try:
+            cache[key] = int(cache.get(key) or default)
+        except (TypeError, ValueError):
+            cache[key] = default
+    cache["max_mb"] = max(64, cache["max_mb"])
+    cache["workers"] = max(1, min(8, cache["workers"]))
+    cache["static_prefix"] = str(cache.get("static_prefix") or "").strip()
     return config

@@ -20,6 +20,34 @@
     return String(src || "").replace(/["\\]/g, encodeURIComponent);
   }
 
+  const serverPrefetchRequests = new Map();
+  function proxyMediaUrl(src) {
+    return "/gmp-proxy?url=" + encodeURIComponent(src);
+  }
+  function mediaFetchUrl(src) {
+    return isConstrainedViewport() ? proxyMediaUrl(src) : src;
+  }
+  // Ask the agent to pull a clip into its bounded on-disk cache. /gmp-proxy then serves it as a
+  // same-origin static file (Range/sendfile) instead of streaming from the remote host.
+  function requestServerPrefetch(src) {
+    if (!src) return;
+    const now = Date.now();
+    const last = serverPrefetchRequests.get(src);
+    if (last && now - last < 30000) return;
+    serverPrefetchRequests.set(src, now);
+    while (serverPrefetchRequests.size > 64) {
+      const oldest = serverPrefetchRequests.keys().next().value;
+      serverPrefetchRequests.delete(oldest);
+    }
+    try {
+      fetch(proxyMediaUrl(src) + "&prefetch=1", {
+        method: "GET",
+        cache: "no-store",
+        credentials: "same-origin",
+      }).catch(function () {});
+    } catch (err) {}
+  }
+
   async function fetchBlobUrl(src) {
     const response = await fetch(src);
     if (!response.ok) throw new Error("HTTP " + response.status);
@@ -74,7 +102,7 @@
     }
     const mp4 = mp4boxLib.createFile();
     const tracks = {};
-    const WARM_LOOPS = 2;
+    const WARM_LOOPS = 1;
     const KEEP_BEHIND_LOOPS = 6;
     const AHEAD_LOOPS = 2;
     let tracksExpected = 0;
@@ -984,10 +1012,12 @@
         const src = item.src;
         if (videoPrefetchJobsRef.current.has(src)) return;
         if (videoBufferCacheRef.current.has(src)) return;
+        requestServerPrefetch(src);
         const job = { controller: null };
         const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
         job.controller = controller;
-        const promise = fetch(src, controller ? { signal: controller.signal } : undefined)
+        const fetchSrc = isConstrainedViewport() ? proxyMediaUrl(src) + "&wait=1" : src;
+        const promise = fetch(fetchSrc, controller ? { signal: controller.signal } : undefined)
           .then(function (response) {
             if (!response.ok) throw new Error("HTTP " + response.status);
             const length = Number(response.headers && response.headers.get && response.headers.get("content-length"));
@@ -1171,7 +1201,8 @@
     const preloadMediaVideo = React.useCallback(
       function (item) {
         if (!item || item.type !== "video" || !item.src || isGeckoBrowser()) return;
-        const src = item.external ? "/gmp-proxy?url=" + encodeURIComponent(item.src) : item.src;
+        if (item.external) requestServerPrefetch(item.src);
+        const src = item.external ? proxyMediaUrl(item.src) + "&wait=1" : item.src;
         const preloaders = videoPreloadersRef.current;
         if (preloaders.has(src)) return;
         const video = document.createElement("video");
@@ -2644,7 +2675,7 @@
           }
           const oldObjectUrl = session.objectUrl;
           session.objectUrl = null;
-          const proxyUrl = "/gmp-proxy?url=" + encodeURIComponent(mediaSrc);
+          const proxyUrl = proxyMediaUrl(mediaSrc);
           session.url = proxyUrl;
           if (session.video) {
             try {
@@ -2684,7 +2715,7 @@
                 videoBufferCacheRef.current.delete(mediaSrc);
                 return ready;
               }
-              return fetch(mediaSrc, controller ? { signal: controller.signal } : undefined).then(
+              return fetch(mediaFetchUrl(mediaSrc), controller ? { signal: controller.signal } : undefined).then(
                 function (response) {
                   if (!response.ok) throw new Error("HTTP " + response.status);
                   return response.arrayBuffer();
@@ -2692,7 +2723,7 @@
               );
             });
           } else {
-            bufferPromise = fetch(mediaSrc, controller ? { signal: controller.signal } : undefined).then(
+            bufferPromise = fetch(mediaFetchUrl(mediaSrc), controller ? { signal: controller.signal } : undefined).then(
               function (response) {
                 if (!response.ok) throw new Error("HTTP " + response.status);
                 const length = Number(response.headers && response.headers.get && response.headers.get("content-length"));
@@ -2908,7 +2939,8 @@
             if (mobileProxyPrewarm) {
               // Blink phones: buffer the next external clip through /gmp-proxy in the hidden
               // slot so adopting it on swipe shows the first frame immediately.
-              const proxyUrl = "/gmp-proxy?url=" + encodeURIComponent(target.src);
+              requestServerPrefetch(target.src);
+              const proxyUrl = proxyMediaUrl(target.src) + "&wait=1";
               session.url = proxyUrl;
               videoEl.muted = true;
               videoEl.playsInline = true;
@@ -2971,7 +3003,7 @@
             }
             if (!buffer && !entry.disposed) {
               const response = await fetch(
-                target.src,
+                mediaFetchUrl(target.src),
                 controller ? { signal: controller.signal } : undefined
               );
               if (response.ok) buffer = await response.arrayBuffer();

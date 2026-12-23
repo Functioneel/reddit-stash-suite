@@ -20,6 +20,11 @@ services:
       AGENT_TOKEN: ${AGENT_TOKEN:-}
       # Folder inside a Stash library where downloads go; same path as Stash sees it.
       DOWNLOADS_ROOT: ${DOWNLOADS_ROOT:-/Stash/Download/Reddit}
+      # Optional bounded cache for external placeholder videos (prefetched by the player).
+      MEDIA_CACHE_MB: ${MEDIA_CACHE_MB:-1024}
+      MEDIA_CACHE_WORKERS: ${MEDIA_CACHE_WORKERS:-2}
+      # Same-origin nginx static prefix (sendfile/Range) for cached media; empty = agent serves it.
+      MEDIA_CACHE_STATIC_PREFIX: ${MEDIA_CACHE_STATIC_PREFIX:-}
     ports:
       # Stash must reach this port.
       - "${AGENT_PORT:-8787}:8787"
