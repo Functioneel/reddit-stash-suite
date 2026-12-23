@@ -213,6 +213,19 @@ decoder sessions competing**, plus the old local loop mechanism.
   and made 50 fps scene 2766 cadence match the debug/plugins-off runs. Keep plugin settings small,
   and inspect plugin traffic with temporary nginx `$request_body` logging when a page feels heavy.
   Disabled plugins' stale settings are still shipped by Stash.
+- **ModernUI is the remaining main-thread offender on the player page.** It runs
+  `setInterval(tick, 300)`, `setInterval(sync, 1000)` and several `document.body` subtree
+  MutationObservers on every page. Measured on 50 fps scene 2766 with SurfaceFlinger frame
+  intervals: all other plugins enabled + ModernUI gave ~136 late 35 ms intervals / 21 s
+  (stdev 8.4–9.0); disabling only ModernUI dropped that to ~66 / 21 s (stdev ~7.0) — equal to
+  disabling every plugin. The local copy of `ModernUI/modern-ui.js` now returns immediately when
+  `gallery-mixed-player=1` or the player route is active; original backup is
+  `/home/rick/modern-ui.js.bak-player-guard`. Re-apply the guard if ModernUI updates.
+- Binary-search plugin interference with 20+ s SurfaceFlinger `--latency` captures on the real
+  phone: load the player at `?gallery-mixed-player=1&gallery=<id>&item=0`, wait for playback, then
+  compare late-interval counts and stdev. Short captures are too noisy; 100–130 polls (~20 s) are
+  needed to separate plugin sets reliably. Test with a single tab; closed/background tabs can
+  skew results.
 - Test harness with adb (Windows `C:\adb\adb.exe` or on PATH):
   - Close all tabs or old player tabs pollute the decoder log. `am force-stop` restores old tabs on
     next launch; use the tabs UI to close extras. Launched `gallery=` URLs should show tab count 1.
