@@ -12,6 +12,29 @@
   color: #f2f4f8;
   overscroll-behavior: none;
   -webkit-tap-highlight-color: transparent;
+  overflow: hidden;
+}
+
+/* Ambient backdrop fills letterbox areas with a blurred copy of the current thumb/poster and
+   gives loading/transition layers something continuous behind them instead of black. */
+.gallery-mixed-player-backdrop {
+  position: absolute;
+  inset: -36px;
+  z-index: 0;
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
+  filter: blur(30px) brightness(0.4) saturate(0.85);
+  transform: scale(1.12);
+  pointer-events: none;
+  opacity: 0.95;
+}
+
+/* Other installed plugins inject fixed floating buttons (DupeFinder / SceneMoverPathFix).
+   Hide them only while the fullscreen player is mounted so they cannot overlap or steal touches. */
+body.gallery-mixed-player-active #df-button,
+body.gallery-mixed-player-active #sm-button {
+  display: none !important;
 }
 
 .gallery-mixed-player:fullscreen,
@@ -27,6 +50,8 @@
 }
 
 .gallery-mixed-player-bar {
+  position: relative;
+  z-index: 4;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -96,6 +121,7 @@
 
 .gallery-mixed-player-stage {
   position: relative;
+  z-index: 1;
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
@@ -106,10 +132,15 @@
 .gallery-mixed-player-slide {
   position: absolute;
   inset: 0;
+  z-index: 1;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 0.5rem;
+}
+
+.gallery-mixed-player-slide-pending {
+  opacity: 0;
 }
 
 .gallery-mixed-player-media {
@@ -118,7 +149,7 @@
   max-height: 100%;
   object-fit: contain;
   margin: auto;
-  background: #000;
+  background: transparent;
   user-select: none;
   -webkit-user-select: none;
   -webkit-user-drag: none;
@@ -204,6 +235,7 @@
   left: 0;
   right: 0;
   bottom: 0;
+  z-index: 3;
   padding: 0.5rem 0.75rem;
   background: linear-gradient(transparent, rgba(0, 0, 0, 0.75));
   font-size: 0.9rem;
@@ -214,6 +246,8 @@
 }
 
 .gallery-mixed-player-center {
+  position: relative;
+  z-index: 2;
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
@@ -234,6 +268,8 @@
 
 @media (max-width: 820px) {
   .gallery-mixed-player-bar {
+    position: relative;
+    z-index: 4;
     align-items: stretch;
     gap: 0.3rem;
     padding: calc(0.35rem + env(safe-area-inset-top)) max(0.45rem, env(safe-area-inset-right)) 0.4rem
@@ -305,8 +341,18 @@
 
   .gallery-mixed-player-controls-secondary {
     display: none;
-    width: 100%;
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    z-index: 6;
+    width: auto;
+    flex-wrap: wrap;
     gap: 0.32rem;
+    padding: 0.4rem max(0.45rem, env(safe-area-inset-right)) 0.5rem max(0.45rem, env(safe-area-inset-left));
+    background: rgba(9, 11, 15, 0.94);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
   }
 
   .gallery-mixed-player-menu-open .gallery-mixed-player-controls-secondary {
@@ -370,7 +416,8 @@
   }
 
   .gallery-mixed-player-caption {
-    padding: 0.35rem 0.6rem calc(0.4rem + env(safe-area-inset-bottom));
+    padding: 0.35rem max(0.6rem, env(safe-area-inset-right)) calc(0.5rem + env(safe-area-inset-bottom))
+      max(0.6rem, env(safe-area-inset-left));
     font-size: 0.8rem;
     line-height: 1.25;
     white-space: normal;

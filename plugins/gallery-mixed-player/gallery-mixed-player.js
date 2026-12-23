@@ -14,6 +14,11 @@
   const HOME_URL = "/?gallery-mixed-player=1";
   const PROGRESS_KEY = "gallery-mixed-player-progress";
   const PRELOAD_KEY = "gallery-mixed-player-preload-galleries";
+  const LAST_FRAME_KEY = "gallery-mixed-player-last-frame";
+
+  function backdropUrl(src) {
+    return String(src || "").replace(/["\\]/g, encodeURIComponent);
+  }
 
   async function fetchBlobUrl(src) {
     const response = await fetch(src);
@@ -730,6 +735,15 @@
     const [slideVisible, setSlideVisible] = React.useState(true);
     const [activeSlot, setActiveSlot] = React.useState(0);
     const [preloadTarget, setPreloadTarget] = React.useState(null);
+    const [localStandbyFor, setLocalStandbyFor] = React.useState(null);
+    const localStandbyRef = React.useRef(null);
+    const [backdropSrc, setBackdropSrc] = React.useState(function () {
+      try {
+        return window.localStorage.getItem(LAST_FRAME_KEY) || "";
+      } catch (err) {
+        return "";
+      }
+    });
     const [preloadCount, setPreloadCount] = React.useState(function () {
       try {
         const stored = Number(window.localStorage.getItem(PRELOAD_KEY));
@@ -1026,7 +1040,12 @@
         cache.delete(key);
         cache.set(key, promise);
       }
-      if (consume) cache.delete(key);
+      if (consume) {
+        // Keep the resolved descriptor cached (LRU-refreshed) so swiping back/forward does not
+        // have to wait for GraphQL again. Explicit refresh paths delete the key themselves.
+        cache.delete(key);
+        cache.set(key, promise);
+      }
       return promise;
     }, []);
 
@@ -1130,6 +1149,16 @@
         requestVideoBlob(src, false).catch(function () {});
       },
       [requestVideoBlob]
+    );
+
+    React.useEffect(
+      function () {
+        document.body.classList.add("gallery-mixed-player-active");
+        return function () {
+          document.body.classList.remove("gallery-mixed-player-active");
+        };
+      },
+      []
     );
 
     React.useEffect(
@@ -1285,6 +1314,38 @@
     );
 
     const media = items[itemIndex] || null;
+
+    React.useEffect(
+      function () {
+        const src = media
+          ? media.type === "image"
+            ? media.thumb || media.src
+            : media.poster || ""
+          : "";
+        if (!src) return undefined;
+        let cancelled = false;
+        const image = new Image();
+        const apply = function () {
+          if (!cancelled) {
+            setBackdropSrc(function (previous) {
+              return previous === src ? previous : src;
+            });
+            try {
+              window.localStorage.setItem(LAST_FRAME_KEY, src);
+            } catch (err) {}
+          }
+        };
+        image.onload = apply;
+        image.src = src;
+        if (image.complete && image.naturalWidth) apply();
+        return function () {
+          cancelled = true;
+          image.onload = null;
+        };
+      },
+      [media]
+    );
+
     activeSrcRef.current = media && media.type === "video" && media.external ? media.src : null;
     // Never reuse the previous video's URL for even one render.
     const videoSrc =
@@ -1691,14 +1752,23 @@
       [currentGallery, downloadBusy, itemIndex, downloadPlaceholderAndRefresh]
     );
 
+    const previewForDirectionRef = React.useRef(null);
+    const previewPrevGalleryRef = React.useRef(null);
+
     const goNext = React.useCallback(
       function () {
+        const preview = previewForDirectionRef.current;
         if (itemIndex + 1 < items.length) {
+          if (preview) preview(1);
           setItemIndex(itemIndex + 1);
           return;
         }
         if (galleryIndex + 1 < galleries.length) {
-          navigateTo(galleryIndex + 1, 1, false);
+          const proceed = function () {
+            navigateTo(galleryIndex + 1, 1, false);
+          };
+          if (preview) preview(1).then(proceed, proceed);
+          else proceed();
           return;
         }
         setFinished(true);
@@ -1708,12 +1778,18 @@
 
     const goPrev = React.useCallback(
       function () {
+        const preview = previewForDirectionRef.current;
         if (itemIndex > 0) {
+          if (preview) preview(-1);
           setItemIndex(itemIndex - 1);
           return;
         }
         if (galleryIndex > 0) {
-          navigateTo(galleryIndex - 1, -1, true);
+          const proceed = function () {
+            navigateTo(galleryIndex - 1, -1, true);
+          };
+          if (preview) preview(-1).then(proceed, proceed);
+          else proceed();
         }
       },
       [itemIndex, galleryIndex, navigateTo]
@@ -1722,7 +1798,12 @@
     const nextGallery = React.useCallback(
       function () {
         if (galleryIndex + 1 < galleries.length) {
-          navigateTo(galleryIndex + 1, 1, false);
+          const preview = previewForDirectionRef.current;
+          const proceed = function () {
+            navigateTo(galleryIndex + 1, 1, false);
+          };
+          if (preview) preview(1).then(proceed, proceed);
+          else proceed();
         } else {
           setFinished(true);
         }
@@ -1736,16 +1817,16 @@
       if (node._gmpWillChangeTimer) clearTimeout(node._gmpWillChangeTimer);
       if (x === 0 && y === 0) {
         if (animate) {
-          node.style.transition = "transform 220ms cubic-bezier(0.22, 0.61, 0.36, 1), opacity 180ms ease";
+          node.style.transition = "transform 180ms cubic-bezier(0.22, 0.61, 0.36, 1)";
           node.style.transform = "translate3d(0px,0px,0)";
-          node.style.opacity = opacity == null ? "1" : String(opacity);
-          node.style.willChange = "transform, opacity";
+          node.style.opacity = "";
+          node.style.willChange = "transform";
           node._gmpWillChangeTimer = setTimeout(function () {
             node.style.transition = "none";
             node.style.transform = "";
             node.style.opacity = "";
             node.style.willChange = "";
-          }, 240);
+          }, 200);
         } else {
           // At rest, leave NO transform/opacity on the video's ancestor: a persistent
           // translate3d layer forces Gecko/Android to composite video frames and stutters.
@@ -1756,12 +1837,10 @@
         }
         return;
       }
-      node.style.transition = animate
-        ? "transform 220ms cubic-bezier(0.22, 0.61, 0.36, 1), opacity 180ms ease"
-        : "none";
+      node.style.transition = animate ? "transform 180ms cubic-bezier(0.22, 0.61, 0.36, 1)" : "none";
       node.style.transform = "translate3d(" + x + "px," + y + "px,0)";
-      node.style.opacity = opacity == null ? "1" : String(opacity);
-      node.style.willChange = "transform, opacity";
+      node.style.opacity = "";
+      node.style.willChange = "transform";
     }, []);
 
     const clearPeekSoon = React.useCallback(function () {
@@ -1769,15 +1848,41 @@
       peekClearTimerRef.current = setTimeout(function () {
         peekClearTimerRef.current = null;
         peekTokenRef.current++;
+        peekRef.current = null;
         setPeek(null);
       }, 240);
     }, []);
 
     const revealCurrent = React.useCallback(function () {
       peekTokenRef.current++;
+      peekRef.current = null;
       setSlideVisible(true);
       setPeek(null);
     }, []);
+
+    // Keep the peek/previous layer on top until the image is decoded AND painted for two frames.
+    // Clearing the overlay on onLoad alone leaves one or more black frames on Gecko/Android.
+    const revealImage = React.useCallback(
+      function (event) {
+        const img = event && event.currentTarget;
+        let done = false;
+        const finish = function () {
+          if (done) return;
+          done = true;
+          requestAnimationFrame(function () {
+            requestAnimationFrame(revealCurrent);
+          });
+        };
+        if (img && typeof img.decode === "function") {
+          try {
+            img.decode().then(finish, finish);
+            return;
+          } catch (err) {}
+        }
+        finish();
+      },
+      [revealCurrent]
+    );
 
     React.useLayoutEffect(
       function () {
@@ -1839,8 +1944,8 @@
       [galleries, galleryIndex, items, itemIndex, loadGalleryMediaCached]
     );
 
-    const preparePeek = React.useCallback(
-      function (direction, gesture) {
+    const previewForDirection = React.useCallback(
+      function (direction) {
         if (peekClearTimerRef.current) {
           clearTimeout(peekClearTimerRef.current);
           peekClearTimerRef.current = null;
@@ -1855,23 +1960,71 @@
               ? items[itemIndex - 1]
               : null;
         if (local) {
-          gesture.peekReady = true;
-          gesture.peekPromise = Promise.resolve(local);
-          setPeek({ item: local, direction: direction });
-          return;
+          const value = { item: local, direction: direction };
+          peekRef.current = value;
+          setPeek(value);
+          return Promise.resolve(local);
         }
+        peekRef.current = null;
         setPeek(null);
-        const promise = findAdjacentItem(direction).then(function (item) {
+        return findAdjacentItem(direction).then(function (item) {
           if (token === peekTokenRef.current) {
-            gesture.peekReady = true;
-            setPeek(item ? { item: item, direction: direction } : null);
+            const value = item ? { item: item, direction: direction } : null;
+            peekRef.current = value;
+            setPeek(value);
           }
           return item;
         });
-        gesture.peekReady = false;
-        gesture.peekPromise = promise;
       },
       [items, itemIndex, findAdjacentItem]
+    );
+    previewForDirectionRef.current = previewForDirection;
+
+    const previewPrevGallery = React.useCallback(
+      function () {
+        if (peekClearTimerRef.current) {
+          clearTimeout(peekClearTimerRef.current);
+          peekClearTimerRef.current = null;
+        }
+        const token = ++peekTokenRef.current;
+        return (async function () {
+          for (let gi = galleryIndex - 1; gi >= 0; gi--) {
+            try {
+              const media = await loadGalleryMediaCached(galleries[gi].id, false);
+              if (token !== peekTokenRef.current) return null;
+              if (media.items.length) {
+                const item = media.items[0];
+                const value = { item: item, direction: -1 };
+                peekRef.current = value;
+                setPeek(value);
+                return item;
+              }
+            } catch (err) {}
+          }
+          return null;
+        })();
+      },
+      [galleries, galleryIndex, loadGalleryMediaCached]
+    );
+    previewPrevGalleryRef.current = previewPrevGallery;
+
+    const preparePeek = React.useCallback(
+      function (direction, gesture) {
+        const local =
+          direction > 0
+            ? itemIndex + 1 < items.length
+              ? items[itemIndex + 1]
+              : null
+            : itemIndex > 0
+              ? items[itemIndex - 1]
+              : null;
+        gesture.peekReady = !!local;
+        gesture.peekPromise = previewForDirection(direction).then(function (item) {
+          gesture.peekReady = true;
+          return item;
+        });
+      },
+      [items, itemIndex, previewForDirection]
     );
 
     const onStageTouchStart = React.useCallback(function (event) {
@@ -1916,6 +2069,15 @@
         if (!gesture.axis) {
           if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
           gesture.axis = Math.abs(dx) > Math.abs(dy) ? "x" : "y";
+          // Freeze the current video while its ancestor is transformed: compositing a playing
+          // Gecko/Android video layer during the drag causes dropped frames.
+          const activeVideo = videoRef.current;
+          if (activeVideo && !activeVideo.paused) {
+            try {
+              activeVideo.pause();
+              gesture.pausedVideo = true;
+            } catch (err) {}
+          }
         }
         const canNext = itemIndex + 1 < items.length || galleryIndex + 1 < galleries.length;
         const canPrev = itemIndex > 0 || galleryIndex > 0;
@@ -1946,7 +2108,15 @@
         }
         gesture.dx = outX;
         gesture.dy = outY;
-        setSlideStyle(outX, outY, false, 1);
+        gesture.styleX = outX;
+        gesture.styleY = outY;
+        if (!gesture.styleRaf) {
+          gesture.styleRaf = requestAnimationFrame(function () {
+            gesture.styleRaf = null;
+            if (gestureRef.current !== gesture) return;
+            setSlideStyle(gesture.styleX || 0, gesture.styleY || 0, false, 1);
+          });
+        }
         if (event.cancelable) event.preventDefault();
       },
       [
@@ -1963,10 +2133,25 @@
       function (cancelled) {
         const gesture = gestureRef.current;
         if (!gesture) return;
+        const resumePausedVideo = function () {
+          if (!gesture.pausedVideo) return;
+          gesture.pausedVideo = false;
+          const video = videoRef.current;
+          if (!video) return;
+          try {
+            const promise = video.play();
+            if (promise && promise.catch) promise.catch(function () {});
+          } catch (err) {}
+        };
+        if (gesture.styleRaf) {
+          cancelAnimationFrame(gesture.styleRaf);
+          gesture.styleRaf = null;
+        }
         if (cancelled || !gesture.axis) {
           gestureRef.current = null;
           setSlideStyle(0, 0, true, 1);
           clearPeekSoon();
+          resumePausedVideo();
           return;
         }
         const primary = gesture.axis === "x" ? gesture.dx : gesture.dy;
@@ -1984,6 +2169,7 @@
           gestureRef.current = null;
           setSlideStyle(0, 0, true, 1);
           clearPeekSoon();
+          resumePausedVideo();
           return;
         }
         const direction = next ? 1 : -1;
@@ -2012,12 +2198,21 @@
         if (!gesture.peekReady && gesture.peekPromise) {
           gesture.busy = true;
           gestureRef.current = gesture;
+          let started = false;
+          const proceed = function () {
+            if (started) return;
+            started = true;
+            window.setTimeout(startExit, 16);
+          };
+          const fallbackTimer = window.setTimeout(proceed, 60);
           gesture.peekPromise.then(
             function () {
-              window.setTimeout(startExit, 16);
+              window.clearTimeout(fallbackTimer);
+              proceed();
             },
             function () {
-              window.setTimeout(startExit, 16);
+              window.clearTimeout(fallbackTimer);
+              proceed();
             }
           );
         } else {
@@ -2054,7 +2249,12 @@
     const prevGallery = React.useCallback(
       function () {
         if (galleryIndex > 0) {
-          navigateTo(galleryIndex - 1, -1, false);
+          const preview = previewPrevGalleryRef.current;
+          const proceed = function () {
+            navigateTo(galleryIndex - 1, -1, false);
+          };
+          if (preview) preview().then(proceed, proceed);
+          else proceed();
         } else if (items.length) {
           setItemIndex(0);
         }
@@ -2137,18 +2337,31 @@
         const gecko = isGeckoBrowser();
         const currentItem = items[itemIndex] || null;
         const currentIsVideo = !!(currentItem && currentItem.type === "video");
-        const imageCacheLimit = constrained ? 12 : 24;
+        const imageCacheLimit = constrained ? 16 : 24;
         const videoCandidates = [];
+        const imageCache = imageCacheRef.current;
         function preloadImage(src, limitOverride) {
-          if (!src || imageCacheRef.current.has(src)) return;
+          if (!src) return;
+          const existing = imageCache.get(src);
+          if (existing) {
+            // Refresh LRU position so far-away prefetched thumbnails cannot evict near ones.
+            imageCache.delete(src);
+            imageCache.set(src, existing);
+            return;
+          }
           const image = new Image();
           image.decoding = "async";
           image.src = src;
-          imageCacheRef.current.set(src, image);
+          if (typeof image.decode === "function") {
+            try {
+              image.decode().catch(function () {});
+            } catch (err) {}
+          }
+          imageCache.set(src, image);
           const limit = limitOverride || imageCacheLimit;
-          while (imageCacheRef.current.size > limit) {
-            const oldestKey = imageCacheRef.current.keys().next().value;
-            imageCacheRef.current.delete(oldestKey);
+          while (imageCache.size > limit) {
+            const oldestKey = imageCache.keys().next().value;
+            imageCache.delete(oldestKey);
           }
         }
         function preloadItem(item, thumbnailsOnly) {
@@ -2156,10 +2369,10 @@
           if (item.type === "image") {
             const src = thumbnailsOnly ? item.thumb || item.src : item.src;
             if (src) preloadImage(src);
-          } else if (item.type === "video" && item.external) {
+          } else if (item.type === "video") {
             // Peek/poster must be ready before a swipe so the transition never flashes black.
             if (item.poster) preloadImage(item.poster);
-            videoCandidates.push(item);
+            if (item.external) videoCandidates.push(item);
           }
         }
         function preloadPeekImage(item) {
@@ -2167,48 +2380,82 @@
           const src = item.type === "image" ? item.thumb || item.src : item.poster;
           if (src) preloadImage(src, Math.max(imageCacheLimit, 12));
         }
+        function preloadFullImage(item) {
+          if (!item || item.type !== "image" || !item.src) return;
+          preloadImage(item.src);
+          const cached = imageCache.get(item.src);
+          if (cached && typeof cached.decode === "function") {
+            try {
+              cached.decode().catch(function () {});
+            } catch (err) {}
+          }
+        }
         if (constrained) {
           if (itemIndex > 0) preloadPeekImage(items[itemIndex - 1]);
           for (let i = itemIndex + 1; i < Math.min(items.length, itemIndex + 4); i++) {
             preloadPeekImage(items[i]);
           }
         }
+        // Immediate neighbours get the full image decoded so tap/swipe reveals instantly;
+        // farther items stay thumbnail-only to protect mobile memory/bandwidth.
+        preloadFullImage(items[itemIndex + 1]);
+        preloadFullImage(items[itemIndex - 1]);
         for (let i = itemIndex + 1; i < Math.min(items.length, itemIndex + 4); i++) {
-          // Upcoming items only need lightweight thumbnails/posters; the current image is
-          // loaded by the browser once it becomes visible.
           preloadItem(items[i], true);
         }
-        const prefetchDelay = constrained ? (currentIsVideo ? 800 : 200) : 150;
+        preloadFullImage(items[itemIndex + 1]);
+        preloadFullImage(items[itemIndex - 1]);
+        const prefetchDelay = constrained ? 0 : 150;
         const timer = setTimeout(async function () {
-          const end = Math.min(galleries.length, galleryIndex + 1 + preloadCount);
+          // Phones ignore large stored preload values: prefetch only the immediate neighbours,
+          // one worker, so background JSON/image work cannot starve swipe/animation frames.
+          const effectivePreload = constrained ? Math.min(preloadCount, 1) : preloadCount;
           const targets = [];
+          const end = Math.min(galleries.length, galleryIndex + 1 + effectivePreload);
           for (let index = galleryIndex + 1; index < end; index++) {
-            if (galleries[index]) targets.push(galleries[index]);
+            if (galleries[index]) targets.push({ gallery: galleries[index], direction: 1 });
+          }
+          if (constrained) {
+            const start = Math.max(0, galleryIndex - effectivePreload);
+            for (let index = galleryIndex - 1; index >= start; index--) {
+              if (galleries[index]) targets.push({ gallery: galleries[index], direction: -1 });
+            }
           }
           async function worker() {
             while (!cancelled && targets.length) {
-              const gallery = targets.shift();
+              const target = targets.shift();
               try {
-                const media = await loadGalleryMediaCached(gallery.id, false);
+                const media = await loadGalleryMediaCached(target.gallery.id, false);
                 if (cancelled) return;
-                for (const item of media.items) {
+                const itemsToPreload = constrained
+                  ? target.direction > 0
+                    ? media.items.slice(0, 3)
+                    : media.items.slice(-3)
+                  : media.items;
+                for (const item of itemsToPreload) {
                   if (cancelled) return;
                   // Mobile upcoming galleries: cache thumbnails/posters, not full-size images.
                   preloadItem(item, constrained);
+                }
+                if (media.items.length) {
+                  // Boundary item (first of next gallery / last of previous gallery) is the one
+                  // crossed on the next swipe: keep its full image decoded too.
+                  preloadFullImage(target.direction > 0 ? media.items[0] : media.items[media.items.length - 1]);
                 }
               } catch (err) {
                 // Prefetch failures are harmless; the media will load when navigated to.
               }
             }
           }
+          const workers = constrained ? 1 : Math.min(3, targets.length);
           await Promise.all(
-            Array.from({ length: Math.min(3, targets.length) }, function () {
+            Array.from({ length: workers }, function () {
               return worker();
             })
           );
           if (cancelled) return;
           const maxVideos = constrained
-            ? Math.max(1, Math.min(1, preloadCount))
+            ? 0 // phones stream external clips through /gmp-proxy; do not pre-download whole MP4s
             : Math.max(1, Math.min(2, preloadCount + 1));
           const seen = new Set();
           let queued = 0;
@@ -2240,7 +2487,13 @@
 
     React.useEffect(
       function () {
-        if (!preloadCount || !media || media.type !== "video" || !media.external) {
+        if (
+          !preloadCount ||
+          !media ||
+          media.type !== "video" ||
+          !media.external ||
+          isConstrainedViewport()
+        ) {
           setPreloadTarget(null);
           return undefined;
         }
@@ -2445,7 +2698,8 @@
             });
         }
 
-        const candidate = prewarmRef.current;
+        const useNativeProxy = isConstrainedViewport();
+        const candidate = useNativeProxy ? null : prewarmRef.current;
         if (
           candidate &&
           candidate.src === mediaSrc &&
@@ -2495,7 +2749,14 @@
           slotSessionsRef.current[slot] = session;
           videoSessionRef.current = session;
           session.fallback = startProxyFallback;
-          startFetchMse();
+          if (useNativeProxy) {
+            // Phones: Range-stream through same-origin /gmp-proxy for instant first frames and no
+            // main-thread MP4Box parsing / full-file memory copies during navigation.
+            session.fetchStarted = true;
+            startProxyFallback();
+          } else {
+            startFetchMse();
+          }
         }
 
         return function () {
@@ -2739,8 +3000,14 @@
           videoSessionRef.current &&
           videoSessionRef.current.seamless
         );
-        video.loop = !seamless;
-        if (seamless) video.removeAttribute("loop");
+        const localDualLoop = !!(
+          media.type === "video" &&
+          !media.external &&
+          localStandbyFor === media.key &&
+          localStandbyRef.current
+        );
+        video.loop = !seamless && !localDualLoop;
+        if (seamless || localDualLoop) video.removeAttribute("loop");
         else video.setAttribute("loop", "");
         video.playsInline = true;
         video.setAttribute("playsinline", "");
@@ -2758,7 +3025,7 @@
           });
         }
       },
-      [media, videoSrc, videoLoading, itemIndex, galleryIndex]
+      [media, videoSrc, videoLoading, itemIndex, galleryIndex, localStandbyFor]
     );
 
     React.useEffect(
@@ -2831,19 +3098,56 @@
       } catch (err) {}
     }
 
-    function handleVideoPlay() {
+    function handleVideoPlay(event) {
+      if (event && event.currentTarget && videoRef.current && event.currentTarget !== videoRef.current) return;
       setNeedsPlayClick(false);
       sendClimaxHeartbeat("playing");
     }
 
-    function handleVideoPause() {
+    function handleVideoPause(event) {
+      if (event && event.currentTarget && videoRef.current && event.currentTarget !== videoRef.current) return;
       sendClimaxHeartbeat("paused");
     }
 
+    function handleLocalMetadata(event) {
+      const video = event && event.currentTarget;
+      if (!video || !media || media.external) return;
+      const duration = Number(video.duration);
+      // Short local clips get a preloaded standby element for a seamless boundary swap.
+      setLocalStandbyFor(duration > 0 && duration <= 30 ? media.key : null);
+    }
+
     function handleVideoEnded(event) {
-      // Some mobile browsers ignore the loop attribute; force an immediate replay.
       const video = (event && event.currentTarget) || videoRef.current;
       if (!video) return;
+      if (media && media.type === "video" && !media.external && video === videoRef.current) {
+        const standby = localStandbyRef.current;
+        if (standby && standby !== video && standby.readyState >= 2) {
+          try {
+            // Swap to the preloaded standby already buffered at t=0; old active becomes the next
+            // standby. Avoids the native seek/flash gap at the loop boundary on Gecko/Android.
+            videoRef.current = standby;
+            localStandbyRef.current = video;
+            standby.classList.remove("gallery-mixed-player-slot-hidden");
+            video.classList.add("gallery-mixed-player-slot-hidden");
+            standby.muted = false;
+            standby.volume = 1;
+            try {
+              standby.currentTime = 0;
+            } catch (err) {}
+            const playPromise = standby.play();
+            if (playPromise && playPromise.catch) playPromise.catch(function () {});
+            video.muted = true;
+            try {
+              video.pause();
+              video.currentTime = 0;
+            } catch (err) {}
+            sendClimaxHeartbeat("playing");
+            return;
+          } catch (err) {}
+        }
+      }
+      // Some mobile browsers ignore the loop attribute; force an immediate replay.
       const activeSession = videoSessionRef.current;
       if (activeSession && activeSession.seamless) {
         // Seamless MSE should extend before ending; if it did end, resume from
@@ -2908,6 +3212,11 @@
         className: "gallery-mixed-player" + (menuOpen ? " gallery-mixed-player-menu-open" : ""),
         ref: containerRef,
       },
+      h("div", {
+        className: "gallery-mixed-player-backdrop",
+        style: backdropSrc ? { backgroundImage: 'url("' + backdropUrl(backdropSrc) + '")' } : null,
+        "aria-hidden": "true",
+      }),
       h(
         "div",
         { className: "gallery-mixed-player-bar" },
@@ -3160,8 +3469,9 @@
                   src: media.src,
                   alt: media.title,
                   className: "gallery-mixed-player-media",
+                  decoding: "async",
                   draggable: false,
-                  onLoad: revealCurrent,
+                  onLoad: revealImage,
                   onDragStart: function (event) {
                     event.preventDefault();
                   },
@@ -3207,21 +3517,51 @@
                           onError: isActiveSlot ? handleVideoError : undefined,
                         });
                       })
-                    : h("video", {
-                        ref: videoRef,
-                        src: media.src,
-                        poster: media.poster,
-                        className: "gallery-mixed-player-media",
-                        playsInline: true,
-                        autoPlay: true,
-                        loop: true,
-                        controls: false,
-                        preload: "auto",
-                        onPlay: handleVideoPlay,
-                        onPause: handleVideoPause,
-                        onEnded: handleVideoEnded,
-                        onError: handleVideoError,
-                      }),
+                    : h(
+                        React.Fragment,
+                        null,
+                        h("video", {
+                          ref: videoRef,
+                          src: media.src,
+                          poster: media.poster,
+                          className: "gallery-mixed-player-media",
+                          playsInline: true,
+                          autoPlay: true,
+                          loop: false,
+                          controls: false,
+                          preload: "auto",
+                          onLoadedMetadata: handleLocalMetadata,
+                          onPlay: handleVideoPlay,
+                          onPause: handleVideoPause,
+                          onEnded: handleVideoEnded,
+                          onError: handleVideoError,
+                        }),
+                        localStandbyFor === media.key
+                          ? h("video", {
+                              ref: localStandbyRef,
+                              key: "local-standby-" + media.key,
+                              src: media.src,
+                              poster: media.poster,
+                              className: "gallery-mixed-player-media gallery-mixed-player-slot-hidden",
+                              playsInline: true,
+                              muted: true,
+                              loop: false,
+                              controls: false,
+                              preload: "auto",
+                              "aria-hidden": "true",
+                              onLoadedMetadata: function (event) {
+                                // Nudge Gecko to buffer the first frame so the loop swap has data.
+                                try {
+                                  if (event.currentTarget.readyState < 2) event.currentTarget.currentTime = 0.001;
+                                } catch (err) {}
+                              },
+                              onPlay: handleVideoPlay,
+                              onPause: handleVideoPause,
+                              onEnded: handleVideoEnded,
+                              onError: handleVideoError,
+                            })
+                          : null
+                      ),
             needsPlayClick &&
               h(
                 "div",

@@ -95,15 +95,72 @@ def test_gallery_mixed_player_resource_guards_present():
     assert "value: [$galleryId]" in text
     assert "window.fetch = function" not in text
     assert "}, 15000);" in text
-    assert "const imageCacheLimit = constrained ? 12 : 24;" in text
+    assert "const imageCacheLimit = constrained ? 16 : 24;" in text
     assert "cache.size > 24" in text
     assert "maxBlobUrls = isConstrainedViewport() ? 1 : 2" in text
     assert "videoBufferBytesLimit" in text
     assert "function ensureMp4Box()" in text
     assert "await ensureMp4Box()" in text
+    assert "const effectivePreload = constrained ? Math.min(preloadCount, 1) : preloadCount;" in text
+    assert "const workers = constrained ? 1 : Math.min(3, targets.length);" in text
     yml_path = os.path.join(ROOT, "plugins", "gallery-mixed-player", "gallery-mixed-player.yml")
     yml = open(yml_path, encoding="utf-8").read()
     assert "mp4box.gzip.js" in yml and "mp4box.all.iife.js" not in yml
+
+
+def test_gallery_mixed_player_mobile_navigation_guards_present():
+    js_path = os.path.join(ROOT, "plugins", "gallery-mixed-player", "gallery-mixed-player.js")
+    text = open(js_path, encoding="utf-8").read()
+    css_path = os.path.join(ROOT, "plugins", "gallery-mixed-player", "gallery-mixed-player.css")
+    css = open(css_path, encoding="utf-8").read()
+
+    # Persistent preview + decode/paint gating before hiding the peek layer.
+    assert "const revealImage = React.useCallback(" in text
+    assert "img.decode().then(finish, finish)" in text
+    assert "requestAnimationFrame(function () {" in text
+    assert ".gallery-mixed-player-slide-pending {\n  opacity: 0;\n}" in css
+    # Button navigation previews + previous-gallery peek.
+    assert "const previewForDirection = React.useCallback(" in text
+    assert "const previewPrevGallery = React.useCallback(" in text
+    assert "previewForDirectionRef.current = previewForDirection;" in text
+    # Mobile prefetch clamp, both directions, LRU refresh, poster preloading for local videos.
+    assert "const existing = imageCache.get(src);" in text
+    assert "for (let index = galleryIndex - 1; index >= start; index--)" in text
+    assert '} else if (item.type === "video") {' in text
+    assert "candidates.push(item)" not in text
+    assert "if (item.external) videoCandidates.push(item);" in text
+    assert "function preloadFullImage(item)" in text
+    assert "image.decode().catch(function () {});" in text
+    # Non-blocking swipe + cached descriptors.
+    assert "const fallbackTimer = window.setTimeout(proceed, 60);" in text
+    assert "Explicit refresh paths delete the key themselves." in text
+    # Freeze current video during drag and rAF-batched transform updates.
+    assert "gesture.pausedVideo = true;" in text
+    assert "const resumePausedVideo = function () {" in text
+    assert "gesture.styleRaf = requestAnimationFrame(function () {" in text
+    assert "transform 180ms cubic-bezier(0.22, 0.61, 0.36, 1)" in text
+    # Mobile external video uses same-origin Range proxy, no full-file prefetch/MSE prewarm.
+    assert "const useNativeProxy = isConstrainedViewport();" in text
+    assert "if (useNativeProxy) {" in text
+    assert "? 0 // phones stream external clips through /gmp-proxy" in text
+    assert "!media.external ||\n          isConstrainedViewport()" in text
+    # More panel overlay + hidden third-party floaters + safe area caption.
+    assert ".gallery-mixed-player-backdrop {" in css
+    assert "filter: blur(30px) brightness(0.4) saturate(0.85);" in css
+    assert "background: transparent;" in css
+    assert "body.gallery-mixed-player-active #df-button" in css
+    assert "body.gallery-mixed-player-active #sm-button" in css
+    assert "position: absolute;\n    top: 100%;" in css
+    assert 'const LAST_FRAME_KEY = "gallery-mixed-player-last-frame";' in text
+    assert "window.localStorage.getItem(LAST_FRAME_KEY)" in text
+    assert "window.localStorage.setItem(LAST_FRAME_KEY, src);" in text
+    # Local short-video standby loop swap.
+    assert "const localStandbyRef = React.useRef(null);" in text
+    assert "const [localStandbyFor, setLocalStandbyFor] = React.useState(null);" in text
+    assert "const localDualLoop = !!(" in text
+    assert "handleLocalMetadata" in text
+    assert 'standby.classList.remove("gallery-mixed-player-slot-hidden");' in text
+    assert 'video.classList.add("gallery-mixed-player-slot-hidden");' in text
 
 
 @pytest.mark.skipif(not NODE, reason="node is not installed")

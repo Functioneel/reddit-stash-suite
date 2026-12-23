@@ -317,6 +317,15 @@ Job:
   and skips agent settings for Climax-only operations. Gallery Mixed Player fetches a gallery and its
   images in one GraphQL query, bounds video/image/blob caches, uses thumbnails for upcoming items and
   lazily decompresses MP4Box.js only when external video MSE playback starts.
+- **Mobile navigation.** Phones cap prefetch to one previous + one next gallery with one worker,
+  keep full adjacent/boundary images decoded, preview target thumb/poster for button navigation too,
+  and hide the peek only after `img.decode()` + two painted frames (no black transition frames).
+  Swipe transitions are non-blocking, batch transforms in `requestAnimationFrame`, freeze the
+  current video while dragging, and stream external videos via `/gmp-proxy` instead of full-file
+  MSE prefetch. The More panel overlays the stage instead of reflowing it, third-party floating
+  buttons are hidden while the player is open, a blurred current/poster backdrop fills letterbox
+  areas (with last-frame restore while loading), and short local videos swap to a preloaded standby
+  element at loop boundaries.
 
 ## Agent HTTP API
 
