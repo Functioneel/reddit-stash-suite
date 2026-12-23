@@ -139,14 +139,23 @@ def test_gallery_mixed_player_mobile_navigation_guards_present():
     assert "const resumePausedVideo = function () {" in text
     assert "gesture.styleRaf = requestAnimationFrame(function () {" in text
     assert "transform 180ms cubic-bezier(0.22, 0.61, 0.36, 1)" in text
-    # Mobile external video uses same-origin Range proxy, no full-file prefetch/MSE prewarm.
-    assert "const useNativeProxy = isConstrainedViewport();" in text
+    # Mobile external video: Blink phones use same-origin Range proxy with proxy prewarm;
+    # Gecko keeps buffered MSE playback for smooth decode.
+    assert "const useNativeProxy = isConstrainedViewport() && !isGeckoBrowser();" in text
     assert "if (useNativeProxy) {" in text
-    assert "? 0 // phones stream external clips through /gmp-proxy" in text
-    assert "!media.external ||\n          isConstrainedViewport()" in text
+    assert "const mobileProxyPrewarm = isConstrainedViewport() && !isGeckoBrowser();" in text
+    assert "Blink phones: buffer the next external clip through /gmp-proxy" in text
+    assert "const mobileProxy = constrained && !isGeckoBrowser();" in text
+    assert "const candidate = prewarmRef.current;" in text
+    assert "const preloadMediaVideo = React.useCallback(" in text
+    assert "const disposeVideoPreloader = React.useCallback(" in text
+    assert "videoPreloadersRef.current" in text
+    assert "const playPromise = video.play();" in text
+    assert "revealRaf1 = requestAnimationFrame(function () {" in text
+    assert "revealRaf2 = requestAnimationFrame(revealCurrent);" in text
     # More panel overlay + hidden third-party floaters + safe area caption.
     assert ".gallery-mixed-player-backdrop {" in css
-    assert "filter: blur(30px) brightness(0.4) saturate(0.85);" in css
+    assert "filter: blur(" not in css and "filter: brightness(" not in css
     assert "background: transparent;" in css
     assert "body.gallery-mixed-player-active #df-button" in css
     assert "body.gallery-mixed-player-active #sm-button" in css

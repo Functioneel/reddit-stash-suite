@@ -765,6 +765,7 @@
     const activeSrcRef = React.useRef(null);
     const videoBufferCacheRef = React.useRef(new Map());
     const videoPrefetchJobsRef = React.useRef(new Map());
+    const videoPreloadersRef = React.useRef(new Map());
     const peekTokenRef = React.useRef(0);
     const peekClearTimerRef = React.useRef(null);
     const peekRef = React.useRef(null);
@@ -1151,6 +1152,70 @@
       [requestVideoBlob]
     );
 
+    const disposeVideoPreloader = React.useCallback(function (src) {
+      const preloaders = videoPreloadersRef.current;
+      const entry = preloaders.get(src);
+      if (!entry) return;
+      entry.disposed = true;
+      preloaders.delete(src);
+      const video = entry.video;
+      try {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      } catch (err) {}
+    }, []);
+
+    // Blink phones: warm the next/previous video URL (same-origin proxy for external clips)
+    // so its first frame is buffered before the swipe lands.
+    const preloadMediaVideo = React.useCallback(
+      function (item) {
+        if (!item || item.type !== "video" || !item.src || isGeckoBrowser()) return;
+        const src = item.external ? "/gmp-proxy?url=" + encodeURIComponent(item.src) : item.src;
+        const preloaders = videoPreloadersRef.current;
+        if (preloaders.has(src)) return;
+        const video = document.createElement("video");
+        video.muted = true;
+        video.playsInline = true;
+        video.preload = "auto";
+        video.setAttribute("playsinline", "");
+        const entry = { video: video, disposed: false };
+        preloaders.set(src, entry);
+        while (preloaders.size > 4) {
+          const oldestKey = preloaders.keys().next().value;
+          if (oldestKey === src) break;
+          disposeVideoPreloader(oldestKey);
+        }
+        let ready = false;
+        const markReady = function () {
+          if (entry.disposed || ready) return;
+          ready = true;
+          try {
+            video.pause();
+            video.currentTime = 0;
+          } catch (err) {}
+        };
+        video.addEventListener("loadeddata", markReady, { once: true });
+        video.src = src;
+        try {
+          const playPromise = video.play();
+          if (playPromise && playPromise.then) {
+            playPromise
+              .then(function () {
+                if (!entry.disposed) {
+                  try {
+                    video.pause();
+                    video.currentTime = 0;
+                  } catch (err) {}
+                }
+              })
+              .catch(function () {});
+          }
+        } catch (err) {}
+      },
+      [disposeVideoPreloader]
+    );
+
     React.useEffect(
       function () {
         document.body.classList.add("gallery-mixed-player-active");
@@ -1187,11 +1252,14 @@
           }
           videoPrefetchJobsRef.current.clear();
           videoBufferCacheRef.current.clear();
+          for (const key of Array.from(videoPreloadersRef.current.keys())) {
+            disposeVideoPreloader(key);
+          }
           imageCacheRef.current.clear();
           galleryMediaCacheRef.current.clear();
         };
       },
-      []
+      [disposeVideoPreloader]
     );
 
     const navigateTo = React.useCallback(
@@ -2400,11 +2468,11 @@
         // farther items stay thumbnail-only to protect mobile memory/bandwidth.
         preloadFullImage(items[itemIndex + 1]);
         preloadFullImage(items[itemIndex - 1]);
+        preloadMediaVideo(items[itemIndex + 1]);
+        preloadMediaVideo(items[itemIndex - 1]);
         for (let i = itemIndex + 1; i < Math.min(items.length, itemIndex + 4); i++) {
           preloadItem(items[i], true);
         }
-        preloadFullImage(items[itemIndex + 1]);
-        preloadFullImage(items[itemIndex - 1]);
         const prefetchDelay = constrained ? 0 : 150;
         const timer = setTimeout(async function () {
           // Phones ignore large stored preload values: prefetch only the immediate neighbours,
@@ -2440,7 +2508,10 @@
                 if (media.items.length) {
                   // Boundary item (first of next gallery / last of previous gallery) is the one
                   // crossed on the next swipe: keep its full image decoded too.
-                  preloadFullImage(target.direction > 0 ? media.items[0] : media.items[media.items.length - 1]);
+                  const boundaryItem =
+                    target.direction > 0 ? media.items[0] : media.items[media.items.length - 1];
+                  preloadFullImage(boundaryItem);
+                  preloadMediaVideo(boundaryItem);
                 }
               } catch (err) {
                 // Prefetch failures are harmless; the media will load when navigated to.
@@ -2454,9 +2525,12 @@
             })
           );
           if (cancelled) return;
-          const maxVideos = constrained
-            ? 0 // phones stream external clips through /gmp-proxy; do not pre-download whole MP4s
-            : Math.max(1, Math.min(2, preloadCount + 1));
+          const mobileProxy = constrained && !isGeckoBrowser();
+          const maxVideos = mobileProxy
+            ? 0 // Blink phones stream external clips through /gmp-proxy; no whole-MP4 prefetch
+            : constrained
+              ? Math.max(1, Math.min(1, preloadCount))
+              : Math.max(1, Math.min(2, preloadCount + 1));
           const seen = new Set();
           let queued = 0;
           for (const item of videoCandidates) {
@@ -2481,24 +2555,20 @@
         preloadCount,
         prefetchVideo,
         prefetchExternalVideo,
+        preloadMediaVideo,
         loadGalleryMediaCached,
       ]
     );
 
     React.useEffect(
       function () {
-        if (
-          !preloadCount ||
-          !media ||
-          media.type !== "video" ||
-          !media.external ||
-          isConstrainedViewport()
-        ) {
+        if (!preloadCount || !media || media.type !== "video" || !media.external) {
           setPreloadTarget(null);
           return undefined;
         }
         let cancelled = false;
         const currentSrc = media.src;
+        const timerDelay = isConstrainedViewport() && !isGeckoBrowser() ? 200 : 1000;
         const timer = setTimeout(async function () {
           let next = null;
           try {
@@ -2526,7 +2596,7 @@
           } else {
             setPreloadTarget(null);
           }
-        }, 1000);
+        }, timerDelay);
         return function () {
           cancelled = true;
           clearTimeout(timer);
@@ -2698,8 +2768,8 @@
             });
         }
 
-        const useNativeProxy = isConstrainedViewport();
-        const candidate = useNativeProxy ? null : prewarmRef.current;
+        const useNativeProxy = isConstrainedViewport() && !isGeckoBrowser();
+        const candidate = prewarmRef.current;
         if (
           candidate &&
           candidate.src === mediaSrc &&
@@ -2806,6 +2876,7 @@
           controller: null,
         };
         prewarmRef.current = entry;
+        const mobileProxyPrewarm = isConstrainedViewport() && !isGeckoBrowser();
         const session = {
           key: target.src,
           slot: slot,
@@ -2815,9 +2886,9 @@
           cancelled: false,
           fallbackUsed: false,
           fetchStarted: true,
-          proxy: false,
-          seamless: true,
-          deferMonitor: true,
+          proxy: mobileProxyPrewarm,
+          seamless: !mobileProxyPrewarm,
+          deferMonitor: !mobileProxyPrewarm,
         };
         entry.session = session;
         slotSessionsRef.current[slot] = session;
@@ -2834,6 +2905,43 @@
 
         (async function prepare() {
           try {
+            if (mobileProxyPrewarm) {
+              // Blink phones: buffer the next external clip through /gmp-proxy in the hidden
+              // slot so adopting it on swipe shows the first frame immediately.
+              const proxyUrl = "/gmp-proxy?url=" + encodeURIComponent(target.src);
+              session.url = proxyUrl;
+              videoEl.muted = true;
+              videoEl.playsInline = true;
+              videoEl.setAttribute("playsinline", "");
+              videoEl.preload = "auto";
+              const markReady = function () {
+                if (entry.disposed || session.cancelled || entry.adopted) return;
+                try {
+                  videoEl.pause();
+                  videoEl.currentTime = 0;
+                } catch (err) {}
+                entry.ready = true;
+                entry.url = proxyUrl;
+              };
+              videoEl.addEventListener("loadeddata", markReady, { once: true });
+              videoEl.src = proxyUrl;
+              try {
+                const playPromise = videoEl.play();
+                if (playPromise && playPromise.catch) playPromise.catch(function () {});
+                if (typeof videoEl.addEventListener === "function") {
+                  videoEl.addEventListener(
+                    "playing",
+                    function () {
+                      if (!entry.disposed && !session.cancelled && !entry.adopted && entry.url !== proxyUrl) {
+                        markReady();
+                      }
+                    },
+                    { once: true }
+                  );
+                }
+              } catch (err) {}
+              return;
+            }
             let buffer = null;
             const cached = videoBufferCacheRef.current.get(target.src);
             if (cached) {
@@ -2942,10 +3050,14 @@
         let frameHandle = null;
         let raf1 = null;
         let raf2 = null;
+        let revealRaf1 = null;
+        let revealRaf2 = null;
         const finish = function () {
           if (finished) return;
           finished = true;
-          revealCurrent();
+          revealRaf1 = requestAnimationFrame(function () {
+            revealRaf2 = requestAnimationFrame(revealCurrent);
+          });
         };
         const hasFrameCallback = typeof video.requestVideoFrameCallback === "function";
         const requestFrame = function () {
@@ -2985,6 +3097,8 @@
           }
           if (raf1) cancelAnimationFrame(raf1);
           if (raf2) cancelAnimationFrame(raf2);
+          if (revealRaf1) cancelAnimationFrame(revealRaf1);
+          if (revealRaf2) cancelAnimationFrame(revealRaf2);
           clearTimeout(timeout);
         };
       },

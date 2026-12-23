@@ -15,19 +15,19 @@
   overflow: hidden;
 }
 
-/* Ambient backdrop fills letterbox areas with a blurred copy of the current thumb/poster and
-   gives loading/transition layers something continuous behind them instead of black. */
+/* Ambient backdrop fills letterbox areas with a dim, stretched low-res thumb/poster and gives
+   loading/transition layers something continuous behind them instead of black. Deliberately no
+   CSS filter/transform: Gecko/Android drops frames when a blurred full-screen layer sits behind
+   a playing video. */
 .gallery-mixed-player-backdrop {
   position: absolute;
-  inset: -36px;
+  inset: 0;
   z-index: 0;
   background-position: center;
   background-size: cover;
   background-repeat: no-repeat;
-  filter: blur(30px) brightness(0.4) saturate(0.85);
-  transform: scale(1.12);
   pointer-events: none;
-  opacity: 0.95;
+  opacity: 0.3;
 }
 
 /* Other installed plugins inject fixed floating buttons (DupeFinder / SceneMoverPathFix).

@@ -320,12 +320,14 @@ Job:
 - **Mobile navigation.** Phones cap prefetch to one previous + one next gallery with one worker,
   keep full adjacent/boundary images decoded, preview target thumb/poster for button navigation too,
   and hide the peek only after `img.decode()` + two painted frames (no black transition frames).
-  Swipe transitions are non-blocking, batch transforms in `requestAnimationFrame`, freeze the
-  current video while dragging, and stream external videos via `/gmp-proxy` instead of full-file
-  MSE prefetch. The More panel overlays the stage instead of reflowing it, third-party floating
-  buttons are hidden while the player is open, a blurred current/poster backdrop fills letterbox
-  areas (with last-frame restore while loading), and short local videos swap to a preloaded standby
-  element at loop boundaries.
+  Swipe transitions are non-blocking, batch transforms in `requestAnimationFrame` and freeze the
+  current video while dragging. Blink/Chrome phones stream external videos via same-origin
+  `/gmp-proxy` with a hidden-slot proxy prewarm (and preload next/prev video URLs) so adoption on
+  swipe starts immediately; Gecko/Iceraven phones keep buffered MSE playback for smooth decode.
+  The More panel overlays the stage instead of reflowing it, third-party floating buttons are
+  hidden while the player is open, a dim stretched thumb/poster backdrop fills letterbox areas
+  (no CSS blur/transform layer, which caused Gecko playback drops; last frame restored while
+  loading), and short local videos swap to a preloaded standby element at loop boundaries.
 
 ## Agent HTTP API
 
