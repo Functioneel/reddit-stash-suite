@@ -100,21 +100,28 @@ def _media_urls(data):
                         add(html.unescape(media_url).partition("?")[0].replace("/preview.", "/i.", 1))
 
     if domain == "redgifs.com" or "redgifs.com/watch/" in url or "redgifs.com/ifr/" in url:
-        # Reddit's own preview MP4 plays directly in a <video> element (and lets our player loop it).
-        preview_video = (data.get("preview") or {}).get("reddit_video_preview") or {}
-        if preview_video.get("fallback_url"):
-            add(preview_video["fallback_url"])
+        # Prefer redgifs' direct MP4 (has audio) derived from the oEmbed poster URL. Reddit's own
+        # preview MP4 (v.redd.it) is silent, so use it only as a fallback.
+        oembed = ((data.get("media") or {}).get("oembed") or (data.get("secure_media") or {}).get("oembed") or {})
+        thumb_url = str(oembed.get("thumbnail_url") or "")
+        direct = re.match(r"https?://media\.redgifs\.com/(.+?)-(?:poster|mobile|silent)\.jpe?g", thumb_url, re.IGNORECASE)
+        if direct:
+            add(f"https://media.redgifs.com/{direct.group(1)}-mobile.mp4")
         else:
-            match = re.search(r"redgifs\.com/(?:watch|ifr)/([A-Za-z0-9]+)", url, re.IGNORECASE)
-            if match:
-                add(f"https://www.redgifs.com/ifr/{match.group(1)}")
+            preview_video = (data.get("preview") or {}).get("reddit_video_preview") or {}
+            if preview_video.get("fallback_url"):
+                add(preview_video["fallback_url"])
             else:
-                embed_html = str(((data.get("media") or {}).get("oembed") or {}).get("html") or "")
-                embed = re.search(r'src="([^"]+)"', embed_html)
-                if embed:
-                    add(embed.group(1))
-                for frame in re.findall(r'src="([^"]+)"', str((data.get("secure_media_embed") or {}).get("content") or "")):
-                    add(frame)
+                match = re.search(r"redgifs\.com/(?:watch|ifr)/([A-Za-z0-9]+)", url, re.IGNORECASE)
+                if match:
+                    add(f"https://www.redgifs.com/ifr/{match.group(1)}")
+                else:
+                    embed_html = str(oembed.get("html") or "")
+                    embed = re.search(r'src="([^"]+)"', embed_html)
+                    if embed:
+                        add(embed.group(1))
+                    for frame in re.findall(r'src="([^"]+)"', str((data.get("secure_media_embed") or {}).get("content") or "")):
+                        add(frame)
 
     if data.get("is_video") or domain in ("v.redd.it", "v.reddit.com"):
         reddit_video = ((data.get("secure_media") or data.get("media") or {}).get("reddit_video")) or {}
