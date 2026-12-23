@@ -295,3 +295,22 @@ decoder sessions competing**, plus the old local loop mechanism.
   and swiping 1415 -> 1416 is also immediate on the MSE path. If a clip is still perceptibly
   worse, compare source frame rate: 50/25/24 fps sources duplicated to 60 fps can show cadence
   judder, while 30/60 fps sources have uniform duplication/no duplication.
+
+## 9. Agent sync: newest listings, progressive placeholders, hourly default
+
+- **Reddit ignores `?sort=new` on user and multireddit `.json` listings.** The old request to
+  `/user/owner/m/multi/.json?sort=new` kept returning Hot, so incremental sync stopped on a known
+  hot post and reported 0 new posts. Use explicit newest paths: `/user/<name>/new.json` and
+  `/user/<owner>/m/<multi>/new.json`; subreddits use `/r/<name>/.json?sort=new`. Verified live:
+  multireddit results now come back newest-first.
+- **Placeholder galleries are flushed during the scan, not after it.** `scan_sources()` accepts an
+  `on_posts` callback and flushes batches every `PLACEHOLDER_FLUSH_POSTS` (100) new/changed posts
+  and at the end of every source. `source_scan.run()` and `/api/sources/check` pass
+  `placeholders.create_placeholder_galleries` as the callback, so placeholders appear before the
+  Download step (and while a long scan is still running) instead of waiting for downloads to
+  finish. Verified with a 250-post mock: batches `[100, 100, 50]`.
+- **Automatic sync default is every 1 hour.** `SchedulerConfig.interval_hours`, the empty
+  `scheduler-config.json` fallback, plugin fallback (`interval_hours <= 0`) and plugin setting
+  descriptions/docs all default to 1.0 hour. It remains configurable via the plugin settings
+  `enabled` / `interval_hours` and the **Apply Scheduler Settings** task or plugin page button; the
+  agent's own scheduler runs while Stash is closed.

@@ -29,26 +29,34 @@ Stash UI / Stashfeed ──GraphQL──▶ Stash ──plugin──▶ Agent AP
 
 > **Alpha.** The database schema, commands and config can still change between minor versions.
 
-> **Reddit shut down its RSS feeds in November 2026.** The sync can no longer discover new posts by itself, so it
-> skips the RSS scan (set `reddit.rss_scan: true` in `config/config.yaml` to run it anyway). Send posts from your browser instead (see
-> [Send posts from the browser](#send-posts-from-the-browser)), share them from the phone through Stashfeed, or use
-> "Download Reddit Post" in Stash. Downloads, imports, galleries and performer links work as before.
+> **Reddit shut down its RSS feeds in November 2026.** The sync discovers new posts from the logged-in Reddit
+> JSON listings instead (`/new.json` for users and multireddits, `.json?sort=new` for subreddits; Reddit ignores
+> `?sort=new` on `.json` for users/multireddits and would return Hot). The old RSS scan is skipped unless
+> `reddit.rss_scan: true` is set in `config/config.yaml`.
 
 ## How a sync works
 
 A Reddit source is a Reddit URL on a Stash performer, e.g. `https://www.reddit.com/user/NAME` or
 `https://www.reddit.com/r/NAME`. Each sync runs these steps:
 
-1. **Sources** – read the Reddit URLs of all performers. Removing a URL in Stash stops that source.
-2. **Download** – download posts that are still pending (for example after a failed attempt) with gallery-dl. A failing
+1. **Sources** - read the Reddit URLs of all performers. Removing a URL in Stash stops that source.
+2. **Scan Reddit sources** - read newest-first listings for every active source; new posts are stored and
+   placeholder galleries are flushed to Stash **during the scan** (every 100 new/changed posts and at the end
+   of each source), before downloads begin. Users and multireddits use `/new.json`; subreddits use
+   `.json?sort=new`.
+3. **Download** - download posts that are still pending (for example after a failed attempt) with gallery-dl. A failing
    post is retried, up to `max_attempts` times.
-3. **Import** – start a Stash scan of the download folder, wait for it, and remember the new scene and image IDs.
+4. **Import** - start a Stash scan of the download folder, wait for it, and remember the new scene and image IDs.
    Covers and previews are generated for new scenes.
-4. **Reconcile** – recover files Stash found that gallery-dl did not report.
-5. **Galleries** – one gallery per post with images, titled after the post, with the post URL.
-6. **Performers** – add the performer to every new scene, image and gallery. Existing performers are kept.
+5. **Reconcile** - recover files Stash found that gallery-dl did not report.
+6. **Galleries** - one gallery per post with images, titled after the post, with the post URL. Downloaded scenes and
+   images replace the external placeholder scenes in the same gallery.
+7. **Performers** - add the performer to every new scene, image and gallery. Existing performers are kept.
+8. **Prune old Reddit posts** - retention (default 500 kept, marked O Count kept).
 
 Only with `reddit.rss_scan: true` an **RSS scan** runs after step 1 (Reddit no longer serves these feeds).
+Automatic sync is configurable in the plugin settings (`enabled`, `interval_hours`); the default interval is
+**1 hour**.
 
 Every step is idempotent: running a sync again only does what is still missing.
 
@@ -303,9 +311,11 @@ the choices made and the gotchas found on the way.
 - **Batched Stash GraphQL.** Gallery create/update, image updates, performer links, placeholder scenes,
   retention deletions and O Count / performer reads use aliased GraphQL batches instead of one HTTP
   request per item. Only the fields each step needs are selected.
-- **Incremental source scans.** A sorted-new listing stops paging once it reaches a known post (full
-  candidate window is kept only for weighted multireddits). Placeholder galleries refresh only new or
-  changed posts.
+- **Incremental newest-first source scans.** User and multireddit listings use explicit `/new.json`
+  endpoints (Reddit ignores `?sort=new` on `.json` for those and returns Hot); subreddits use
+  `.json?sort=new`. Paging stops once a known post is reached (full candidate window is kept only for
+  weighted multireddits). Placeholder galleries are flushed progressively every 100 new/changed posts
+  and after each source, so they appear while the scan is still running and before Download starts.
 - **Short database work.** Gallery sync no longer holds one long ORM transaction across Stash calls;
   targeted `UPDATE`s tolerate rows removed by a parallel post download/retention. SQLite uses WAL,
   `synchronous=NORMAL` and indexes on the hot lookup columns.
@@ -320,8 +330,8 @@ the choices made and the gotchas found on the way.
   (`MEDIA_CACHE_MB`, default 1024). Cached clips are remuxed faststart if needed and served to the
   browser either by the agent with HTTP Range or, with `MEDIA_CACHE_STATIC_PREFIX=/gmp-cache/`,
   directly by nginx `sendfile`/Range; the proxy first redirects to that static path. A normal
-  uncached full GET tees into the cache, and Gecko MSE startup warms only one loop before playback
-  (remaining loops are appended while playing).
+  uncached full GET tees into the cache. Gecko MSE starts after init + 2 segments per track;
+  remaining segments/loops are appended paced while playing.
 - **Plugin page / player.** The page polls one `/api/dashboard` operation, slows down when idle and
   pauses while the tab is hidden. The Python plugin reuses a keep-alive HTTP connection to the agent
   and skips agent settings for Climax-only operations. Gallery Mixed Player fetches a gallery and its
@@ -334,10 +344,17 @@ the choices made and the gotchas found on the way.
   current video while dragging. Blink/Chrome phones stream external videos via same-origin
   `/gmp-proxy` with a paused hidden-slot proxy prewarm (detached preloaders only for local videos;
   background warming waits for the active video's first frame + idle) so adoption on swipe starts
-  immediately. Gecko/Iceraven phones keep buffered MSE playback for smooth decode; MSE uses
-  `sequence`-mode segment reuse, ~1s segments paced between appends, extends loops only near the
-  end of the buffered timeline, and only prefetches next-clip bytes during playback (MP4Box parse
-  happens on swipe) so background work cannot stall the active clip. The More panel overlays the
+  immediately. Gecko/Iceraven phones keep buffered MSE playback for all local clips (96 MB cap,
+  128 MB buffer cache, covering the largest 60 s clips); MSE uses `sequence`-mode segment reuse,
+  source-scaled ~0.85 s segments paced at 180 ms, and a loop lead computed from segment count ×
+  pace. On Gecko the audio `SourceBuffer` is created/appended only after video playback starts
+  (`playing` handler), avoiding a ~0.5 s startup clock stall; video-only clips use the same
+  video-only start path. Local video keys persist across clips, MSE starts decoding directly from
+  `onReady` (before the play effect), and fast flicks commit on `touchmove`. Only next-clip bytes
+  are prefetched during Gecko playback; MP4Box parse happens on swipe. Blink/Chrome phones use
+  native `<video loop>` with no hidden standby swap, one persistent local video element,
+  `visibility:hidden` pending slides, and a Gecko-only backdrop hide to avoid black flickers.
+  The More panel overlays the
   stage instead of reflowing it, third-party floating buttons are hidden while the player is open,
   a dim stretched thumb/poster backdrop fills letterbox areas (no CSS blur/transform layer; hidden
   while a video is playing), and last frame restored while loading. Local scene peek/backdrop/poster
@@ -347,11 +364,11 @@ the choices made and the gotchas found on the way.
   icon. The agent warms missing posters for all local Stash scenes in the background on startup
   (newest galleries first, 3 workers), so peek images are ready before a swipe; the fallback poster
   check still rejects SVG/tiny placeholder screenshots. Paused next/prev local-video preloaders run
-  on both Chrome and Gecko phones (external clips still use server prefetch + hidden-slot prewarm
-  on Blink and MSE byte-prefetch on Gecko). The ambient backdrop is hidden only after a video is
-  actually revealed (never while a transition peek is still visible). Short local videos mount a
-  standby element only after first frames + idle (natural-end pause is ignored and the standby is
-  not seeked at the boundary). Periodic Climax heartbeats are skipped while a video plays and
+  on Chrome phones only; Gecko prefetches bytes without creating extra decoders (external clips use
+  server prefetch + hidden-slot prewarm on Blink and MSE byte-prefetch on Gecko). The ambient
+  backdrop is hidden only after a video is actually revealed (never while a transition peek is
+  still visible). Short local videos mount a standby element on Chrome only; Gecko uses the
+  continuous MSE loop instead. Periodic Climax heartbeats are skipped while a video plays and
   duplicate loop-boundary `playing` heartbeats are suppressed. Opt-in diagnostics:
   `?gmp-debug=1` (or localStorage `gallery-mixed-player-debug=1`) logs frame gaps >1.6x the clip
   baseline with nearby events and shows a small stats overlay via `window.__gmpDebug`.
