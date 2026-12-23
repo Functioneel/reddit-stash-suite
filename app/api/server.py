@@ -448,6 +448,10 @@ def check_sources(request: SourceCheckRequest):
     result = source_scan.scan_sources(config, manual_only=not request.all)
     result.pop("new_urls", None)
     result.pop("new_posts", None)
+    try:
+        result.update(retention.run(config, dry_run=False))
+    except Exception as exc:
+        print(f"Retention failed: {type(exc).__name__}: {exc}", flush=True)
     pending_posts = placeholders.pending_posts()
     try:
         result.update(placeholders.create_placeholder_galleries(config, pending_posts))

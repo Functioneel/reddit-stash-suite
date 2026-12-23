@@ -9,6 +9,7 @@ them.
 import os
 from datetime import datetime
 
+from app.commands.placeholders import placeholder_scene_ids
 from app.database.database import SessionLocal
 from app.database.models import DownloadedFile, RedditPost
 from app.runtime import ui_settings
@@ -99,6 +100,33 @@ def _delete_post_media(stash, files, root):
     return ok
 
 
+def _delete_placeholder_post(stash, post):
+    """Delete a not-yet-downloaded post's placeholder gallery and any fileless placeholder scenes."""
+    if not post.url:
+        return True
+    try:
+        gallery = stash.find_gallery_by_url(post.url)
+    except StashError as exc:
+        print(f"Retention: could not look up placeholder gallery for {post.url}: {exc}")
+        return False
+    if gallery is None:
+        return True
+
+    ok = True
+    for scene_id in placeholder_scene_ids(gallery):
+        try:
+            stash.destroy_scene(scene_id, delete_file=False)
+        except StashError as exc:
+            ok = False
+            print(f"Retention: could not delete placeholder scene {scene_id}: {exc}")
+    try:
+        stash.destroy_gallery(gallery["id"])
+    except StashError as exc:
+        ok = False
+        print(f"Retention: could not delete placeholder gallery {gallery['id']}: {exc}")
+    return ok
+
+
 def run(config, dry_run=None):
     retention = ui_settings.retention_settings(config)
     max_posts = int(retention.get("max_posts") or 0)
@@ -109,6 +137,7 @@ def run(config, dry_run=None):
         "posts_kept_recent": 0,
         "posts_kept_marked": 0,
         "posts_deleted": 0,
+        "placeholder_posts_deleted": 0,
         "posts_would_delete": 0,
         "posts_delete_failed": 0,
     }
@@ -120,11 +149,8 @@ def run(config, dry_run=None):
     db = SessionLocal()
 
     try:
-        posts = (
-            db.query(RedditPost)
-            .filter(RedditPost.downloaded.is_(True), RedditPost.deleted.isnot(True))
-            .all()
-        )
+        # Include pending placeholder posts too, so External media only mode is pruned as well.
+        posts = db.query(RedditPost).filter(RedditPost.deleted.isnot(True)).all()
         posts.sort(key=_sort_key, reverse=True)
 
         recent = posts[:max_posts]
@@ -133,8 +159,28 @@ def run(config, dry_run=None):
         if not older:
             return result
 
-        print(f"Retention: {len(posts)} downloaded posts, keeping newest {len(recent)}, checking {len(older)} older")
+        print(
+            f"Retention: {len(posts)} posts ({sum(1 for p in posts if p.downloaded)} downloaded, "
+            f"{sum(1 for p in posts if not p.downloaded)} placeholder), keeping newest {len(recent)}, "
+            f"checking {len(older)} older"
+        )
         for post in reversed(older):
+            if not post.downloaded:
+                if dry_run:
+                    print(f"DRY RUN - would delete old placeholder post: {post.title or post.url}")
+                    result["posts_would_delete"] += 1
+                    continue
+                if not _delete_placeholder_post(stash, post):
+                    result["posts_delete_failed"] += 1
+                    print(f"Retention: keeping placeholder for retry: {post.title or post.url}")
+                    continue
+                post.deleted = True
+                db.commit()
+                result["posts_deleted"] += 1
+                result["placeholder_posts_deleted"] += 1
+                print(f"Deleted old placeholder post: {post.title or post.url}")
+                continue
+
             files = db.query(DownloadedFile).filter_by(reddit_post_id=post.id).all()
             if keep_ocount > 0 and _is_marked(stash, files, keep_ocount):
                 result["posts_kept_marked"] += 1
