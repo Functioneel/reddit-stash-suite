@@ -123,6 +123,10 @@
   user-select: none;
   -webkit-user-select: none;
   -webkit-user-drag: none;
+}
+
+/* Fade/scale only images; animating transform on <video> causes start stutter on mobile. */
+img.gallery-mixed-player-media {
   animation: gallery-mixed-player-media-in 200ms cubic-bezier(0.22, 0.61, 0.36, 1);
 }
 

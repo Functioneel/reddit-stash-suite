@@ -540,6 +540,7 @@
       [stopClimaxSession]
     );
     const videoBlobCacheRef = React.useRef(new Map());
+    const activeBlobSrcRef = React.useRef(null);
     const videoJobsRef = React.useRef(new Map());
     const videoQueueRef = React.useRef([]);
     const videoActiveRef = React.useRef(0);
@@ -574,11 +575,18 @@
       cache.delete(src);
       cache.set(src, url);
       while (cache.size > preloadLimitRef.current) {
-        const oldestKey = cache.keys().next().value;
-        if (oldestKey === src) break;
-        const oldUrl = cache.get(oldestKey);
-        cache.delete(oldestKey);
-        URL.revokeObjectURL(oldUrl);
+        // Never revoke the blob URL currently playing, or mobile playback dies at loop/seek.
+        const active = activeBlobSrcRef.current;
+        let evicted = false;
+        for (const key of cache.keys()) {
+          if (key === src || key === active) continue;
+          const oldUrl = cache.get(key);
+          cache.delete(key);
+          URL.revokeObjectURL(oldUrl);
+          evicted = true;
+          break;
+        }
+        if (!evicted) break;
       }
     }, []);
 
@@ -615,8 +623,14 @@
     const requestVideoBlob = React.useCallback(
       function (src, priority) {
         if (!src) return Promise.reject(new Error("No video URL"));
-        const cached = videoBlobCacheRef.current.get(src);
-        if (cached) return Promise.resolve(cached);
+        const cache = videoBlobCacheRef.current;
+        const cached = cache.get(src);
+        if (cached) {
+          // Refresh LRU position on use.
+          cache.delete(src);
+          cache.set(src, cached);
+          return Promise.resolve(cached);
+        }
         let job = videoJobsRef.current.get(src);
         if (job) {
           if (priority && !job.started) {
@@ -669,6 +683,7 @@
             URL.revokeObjectURL(url);
           }
           videoBlobCacheRef.current.clear();
+          activeBlobSrcRef.current = null;
           imageCacheRef.current.clear();
           galleryMediaCacheRef.current.clear();
         };
@@ -1531,16 +1546,22 @@
         setVideoError(null);
         setNeedsPlayClick(false);
         if (!media || media.type !== "video") {
+          activeBlobSrcRef.current = null;
           return function () {};
         }
         if (!media.external) {
+          activeBlobSrcRef.current = null;
           setVideoSrc(media.src);
           return function () {};
         }
         // External placeholder videos (v.redd.it etc.) are fetched as a blob because Stash's CSP
         // only allows blob:/self media sources. v.redd.it allows cross-origin fetches.
+        activeBlobSrcRef.current = media.src;
         const cachedUrl = videoBlobCacheRef.current.get(media.src);
         if (cachedUrl) {
+          // Refresh LRU position so prefetching doesn't evict what is playing right now.
+          videoBlobCacheRef.current.delete(media.src);
+          videoBlobCacheRef.current.set(media.src, cachedUrl);
           setVideoSrc(cachedUrl);
           return function () {};
         }
@@ -1569,8 +1590,11 @@
         if (!media || media.type !== "video" || !video || !videoSrc) return;
         video.loop = true;
         video.setAttribute("loop", "");
+        video.playsInline = true;
+        video.setAttribute("playsinline", "");
+        video.setAttribute("webkit-playsinline", "");
         video.muted = false;
-        video.load();
+        // Do not call load() here: it restarts the already-started fetch/decode and stutters playback.
         const promise = video.play();
         if (promise && promise.catch) {
           promise.catch(function (err) {
@@ -1580,6 +1604,21 @@
             }
           });
         }
+        const guardLoop = function () {
+          const duration = video.duration;
+          if (!duration || !isFinite(duration) || duration <= 0.5) return;
+          if (video.currentTime >= duration - 0.12 && !video.paused) {
+            // Loop slightly before the end while still playing: avoids mobile autoplay
+            // restrictions after an `ended` event and the gap some browsers add.
+            try {
+              video.currentTime = 0;
+            } catch (err) {}
+          }
+        };
+        video.addEventListener("timeupdate", guardLoop);
+        return function () {
+          video.removeEventListener("timeupdate", guardLoop);
+        };
       },
       [media, videoSrc, itemIndex, galleryIndex]
     );
