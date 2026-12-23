@@ -270,3 +270,19 @@ decoder sessions competing**, plus the old local loop mechanism.
   backdrop `opacity:0` hide to Gecko (`.gallery-mixed-player-gecko`). Verified with rapid
   screenshots across swipes: no near-black stage frames (brightness steady ~110); both Iceraven
   and Chrome reported smooth playback after the 60 fps + player changes.
+- **Gecko swipe transition stutter = MSE playback clock stalled ~0.5 s when the audio
+  SourceBuffer existed before `video.play()`.** Measured with client-timestamped beacons: the
+  video first frame presented (`requestVideoFrameCallback`) at ~0.15 s, but `video.currentTime`
+  stayed `0` for another 0.3-0.5 s (visible frozen first frame after every swipe). Removing the
+  audio track made the clock advance immediately; muting the element did not. Fix: on
+  Gecko/Android add video SourceBuffer only, start playback, then create/append the audio
+  SourceBuffer from the `playing` handler (`session.unlockAudio`) and let queued audio segments
+  drain. Also pace MSE appends at 180 ms (not 35 ms) and compute the next-loop monitor lead from
+  actual segment count × pace so the whole next loop is still buffered before its boundary;
+  publish the MSE blob URL + direct `video.play()` as soon as the initial segments are appended;
+  keep one persistent local `<video>` key; commit fast flicks on `touchmove` once velocity/axis
+  is clear instead of waiting for `touchend`. After the fix, `currentTime` advances immediately
+  after reveal and the new clip's first decoder sample is ~58-60 renderFps with `discard=0`
+  (was 26-36 renderFps with drops). Video-only clips have no audio SourceBuffer and work through
+  the same video-only start path. Verify audio-bearing clips separately in `dumpsys
+  media.audio_flinger` (AudioTrack add with frames written); Chrome native path is unaffected.

@@ -205,7 +205,7 @@
     const SEGMENT_SAMPLES = constrainedGecko ? 30 : 120;
     // Yield between follow-up loop segments so MSE append work never lands as one burst; a 6ms
     // burst of ~30-60 appends dropped a frame at every loop extension on IceRaven.
-    const APPEND_PACE_MS = constrainedGecko ? 35 : 6;
+    const APPEND_PACE_MS = constrainedGecko ? 180 : 6;
     let tracksExpected = 0;
     let tracksDone = 0;
     let clipDuration = 0;
@@ -284,7 +284,9 @@
     function pump(id) {
       if (session.cancelled) return;
       const info = tracks[id];
-      if (!info || info.updating || !info.queue.length) return;
+      if (!info || !info.sb || info.updating || !info.queue.length) return;
+      // Deferred audio SourceBuffer is created only after video playback starts (see unlockAudio).
+      if (info.deferredAudio) return;
       const item = info.queue.shift();
       info.updating = true;
       const operationStarted = DEBUG_ENABLED ? performance.now() : 0;
@@ -377,7 +379,11 @@
       const currentLoop = Math.max(0, Math.floor(current / clipDuration));
       // Extend only near the end of the already-buffered timeline: a 28-60s clip needs no
       // follow-up loop appends during its first half, so playback stays quiet after startup.
-      const lead = Math.min(8, Math.max(1, clipDuration * 0.2));
+      // Queue the next loop early enough that paced appends finish before the loop boundary.
+      let loopSegments = 0;
+      for (const info of Object.values(tracks)) loopSegments += info.base.length + (info.init ? 1 : 0);
+      const appendLead = (loopSegments * APPEND_PACE_MS) / 1000 * 1.25 + 0.5;
+      const lead = Math.min(clipDuration * 0.8, Math.max(clipDuration * 0.2, appendLead, 1));
       const ahead = loopsQueued * clipDuration - current;
       const want = currentLoop + AHEAD_LOOPS;
       if (ahead < lead && loopsQueued < want) queueLoop(loopsQueued);
@@ -419,8 +425,12 @@
       if (started || session.cancelled) return;
       const list = Object.values(tracks);
       if (!list.length) return;
+      const videoTracks = list.filter(function (t) {
+        return t.track && t.track.type === "video";
+      });
+      const readyTracks = videoTracks.length ? videoTracks : list;
       const ready = constrainedGecko
-        ? list.every(function (t) {
+        ? readyTracks.every(function (t) {
             return t.initDone && (t.appendedSegments || 0) >= 2;
           })
         : list.every((t) => (t.appendedLoop || 0) >= WARM_LOOPS);
@@ -433,6 +443,30 @@
       // not from buffer-ready, so follow-up appends never land in the startup frames.
       if (!session.deferMonitor && video && !video.paused) startMonitor();
     }
+
+    // Gecko/Android MSE stalls the playback clock ~0.5 s if an audio SourceBuffer is created
+    // before video.play() starts. Start video-only first; add/append audio after playback begins.
+    session.unlockAudio = function () {
+      if (session.audioUnlocked) return;
+      session.audioUnlocked = true;
+      for (const info of Object.values(tracks)) {
+        if (!info || !info.track || info.track.type !== "audio") continue;
+        if (info.deferredAudio) {
+          try {
+            const sb = mediaSource.addSourceBuffer(info.mime);
+            try {
+              sb.mode = "sequence";
+              info.sequenceMode = sb.mode === "sequence";
+            } catch (modeErr) {}
+            info.sb = sb;
+            info.deferredAudio = false;
+          } catch (err) {
+            continue;
+          }
+        }
+        pump(info.track.id);
+      }
+    };
 
     function beginLoops() {
       if (session.cancelled) return;
@@ -474,17 +508,25 @@
           (track.type === "video" ? "video/mp4" : "audio/mp4") + '; codecs="' + track.codec + '"';
         if (!window.MediaSource || !window.MediaSource.isTypeSupported(mime)) continue;
         try {
-          const sb = mediaSource.addSourceBuffer(mime);
-          // "sequence" mode places repeated timestamp-shifted appends in order by itself, so the
-          // parsed segments can be re-appended untouched (no per-loop copy/parse on the main thread).
+          const deferAudio = constrainedGecko && track.type === "audio";
+          let sb;
           let sequenceMode = false;
-          try {
-            sb.mode = "sequence";
-            sequenceMode = sb.mode === "sequence";
-          } catch (modeErr) {}
+          if (!deferAudio) {
+            sb = mediaSource.addSourceBuffer(mime);
+            // "sequence" mode places repeated timestamp-shifted appends in order by itself, so the
+            // parsed segments can be re-appended untouched (no per-loop copy/parse on the main thread).
+            try {
+              sb.mode = "sequence";
+              sequenceMode = sb.mode === "sequence";
+            } catch (modeErr) {}
+          } else {
+            sb = {};
+          }
           tracks[track.id] = {
             track: track,
             sb: sb,
+            mime: mime,
+            deferredAudio: deferAudio,
             queue: [],
             updating: false,
             base: [],
@@ -1152,6 +1194,7 @@
     const loadTokenRef = React.useRef(0);
     const slideRef = React.useRef(null);
     const gestureRef = React.useRef(null);
+    const finishGestureRef = React.useRef(null);
     const videoSessionRef = React.useRef(null);
     const slotElsRef = React.useRef([null, null]);
     const slotSessionsRef = React.useRef([null, null]);
@@ -2759,6 +2802,20 @@
             setSlideStyle(gesture.styleX || 0, gesture.styleY || 0, false, 1);
           });
         }
+        // Fast flicks: commit as soon as the swipe is unambiguous instead of waiting for
+        // touchend (which freezes the old clip ~150 ms during the synthetic swipe gesture).
+        const canDirection = direction > 0 ? canNext : canPrev;
+        const quickVelocity = Math.abs(primaryRaw) / Math.max(1, Date.now() - gesture.at);
+        if (
+          canDirection &&
+          Math.abs(primaryRaw) >= 64 &&
+          quickVelocity > 0.45 &&
+          finishGestureRef.current
+        ) {
+          finishGestureRef.current(false);
+          if (event.cancelable) event.preventDefault();
+          return;
+        }
         if (event.cancelable) event.preventDefault();
       },
       [
@@ -2774,7 +2831,7 @@
     const finishStageGesture = React.useCallback(
       function (cancelled) {
         const gesture = gestureRef.current;
-        if (!gesture) return;
+        if (!gesture || gesture.busy) return;
         const resumePausedVideo = function () {
           if (!gesture.pausedVideo) return;
           gesture.pausedVideo = false;
@@ -2874,6 +2931,8 @@
         preparePeek,
       ]
     );
+
+    finishGestureRef.current = finishStageGesture;
 
     const onStageTouchEnd = React.useCallback(
       function () {
@@ -3381,10 +3440,14 @@
                       buffer,
                       function () {
                         if (session.cancelled) return;
-                        // Only hand the MSE blob URL to the play effect once the initial
-                        // segments are appended. Publishing it earlier let the browser start
-                        // on the first decoded frame and then stall waiting for the rest of
-                        // the start-up appends (seen as lg=...@0.033 on swipes).
+                        // Start decoding immediately; the play effect later sees it running.
+                        const v = session.video;
+                        if (v) {
+                          try {
+                            const p = v.play();
+                            if (p && p.catch) p.catch(function () {});
+                          } catch (err) {}
+                        }
                         setExternalVideoSrc({ key: mediaSrc, url: session.url });
                         setVideoLoading(false);
                       },
@@ -4193,6 +4256,9 @@
       if (playingSession && playingSession.seamless && playingSession.startMonitor) {
         playingSession.startMonitor();
       }
+      if (playingSession && playingSession.unlockAudio) {
+        playingSession.unlockAudio();
+      }
       scheduleLocalStandby();
       sendClimaxHeartbeat("playing");
     }
@@ -4604,9 +4670,7 @@
                 media.type === "video"
                   ? media.external
                     ? "external-video-slide"
-                    : media.useMse
-                      ? media.key
-                      : "local-video-slide"
+                    : "local-video-slide"
                   : media.key,
               ref: slideRef,
               className:
