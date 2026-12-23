@@ -294,6 +294,9 @@ Job:
 
 ## Performance and resource use
 
+See [OPTIMIZATIONS.md](OPTIMIZATIONS.md) for the short story behind the biggest optimizations,
+the choices made and the gotchas found on the way.
+
 - **Agent scans skip expensive Stash generation.** `metadataScan` requests disable previews, sprites,
   image previews and phashes (covers/thumbnails stay on); `metadataGenerate` creates covers only.
   Previews can still be generated manually in Stash when wanted.
