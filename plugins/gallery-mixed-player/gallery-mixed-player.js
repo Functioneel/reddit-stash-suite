@@ -36,6 +36,18 @@
     return data.runPluginOperation;
   }
 
+  async function runClimaxOperation(args) {
+    let lastError = null;
+    for (const pluginId of ["reddit-stash-agent-custom", "reddit-stash-agent"]) {
+      try {
+        return await runPluginOperation(pluginId, Object.assign({ mode: "climax_session" }, args));
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    throw lastError || new Error("Climax backend plugin unavailable");
+  }
+
   function matchingLocalItemIndex(placeholderIndex, oldItems, newItems) {
     const placeholder = oldItems[placeholderIndex];
     if (!placeholder || !newItems.length) return 0;
@@ -387,64 +399,57 @@
     const containerRef = React.useRef(null);
     const loadTokenRef = React.useRef(0);
     const climaxRef = React.useRef({
-      ws: null,
-      url: null,
-      httpUrl: null,
+      configured: false,
+      baseUrl: "",
+      token: "",
       sceneId: null,
       timer: null,
-      pendingO: null,
-      startedSession: false,
+      heartbeatBusy: false,
+      startRequested: false,
       stopRequested: false,
-      hasWebUi: false,
+      lastError: null,
       tabId: "gallery_player_" + Math.random().toString(36).slice(2) + Date.now().toString(36),
     });
 
     const sendClimaxHeartbeat = React.useCallback(function (stateOverride) {
       const climax = climaxRef.current;
-      if (!climax.sceneId || !climax.ws || climax.ws.readyState !== 1) return;
+      if (!climax.sceneId || !climax.configured || climax.heartbeatBusy) return;
       const video = videoRef.current;
       let state = stateOverride;
       if (!state) {
         if (!video) state = "idle";
         else state = !video.paused && !video.ended && video.readyState >= 2 ? "playing" : "paused";
       }
-      try {
-        climax.ws.send(
-          JSON.stringify({
-            type: "heartbeat",
-            source: "stash",
-            tab_id: climax.tabId,
-            scene_id: climax.sceneId,
-            video: { state: state, current_time: video ? video.currentTime || 0 : 0 },
-            sent_at: Date.now(),
-          })
-        );
-      } catch (err) {}
-    }, []);
-
-    const sendClimax = React.useCallback(function (message) {
-      const climax = climaxRef.current;
-      if (!climax.ws || climax.ws.readyState !== 1) return false;
-      try {
-        climax.ws.send(JSON.stringify(message));
-        return true;
-      } catch (err) {
-        return false;
-      }
+      const payload = {
+        action: "heartbeat",
+        scene_id: String(climax.sceneId),
+        tab_id: climax.tabId,
+        source: "stash",
+        state: state,
+        current_time: video ? video.currentTime || 0 : 0,
+        climax_url: climax.baseUrl || "",
+        climax_token: climax.token || "",
+      };
+      climax.heartbeatBusy = true;
+      runClimaxOperation(payload)
+        .catch(function () {})
+        .finally(function () {
+          climax.heartbeatBusy = false;
+        });
     }, []);
 
     const startClimaxSession = React.useCallback(async function () {
       const climax = climaxRef.current;
       if (climax.startRequested || climax.stopRequested) return;
       climax.startRequested = true;
-      // Server-side RPC path (works when Climax is reachable from the Stash host).
-      for (const pluginId of ["reddit-stash-agent-custom", "reddit-stash-agent"]) {
-        try {
-          await runPluginOperation(pluginId, { mode: "climax_session", action: "start" });
-          return;
-        } catch (err) {
-          // try next plugin id; WebSocket start_session is also attempted
-        }
+      try {
+        await runClimaxOperation({
+          action: "start",
+          climax_url: climax.baseUrl || "",
+          climax_token: climax.token || "",
+        });
+      } catch (err) {
+        climax.lastError = errorMessage(err);
       }
     }, []);
 
@@ -452,77 +457,23 @@
       const climax = climaxRef.current;
       if (climax.stopRequested) return;
       climax.stopRequested = true;
-      // Preferred: ask the Stash plugin backend to call Climax's local RPC (avoids browser CORS).
-      for (const pluginId of ["reddit-stash-agent-custom", "reddit-stash-agent"]) {
-        try {
-          await runPluginOperation(pluginId, { mode: "climax_session", action: "stop" });
-          return;
-        } catch (err) {
-          // try the next plugin id / fallback
-        }
+      try {
+        await runClimaxOperation({
+          action: "stop",
+          climax_url: climax.baseUrl || "",
+          climax_token: climax.token || "",
+        });
+      } catch (err) {
+        climax.lastError = errorMessage(err);
       }
-      // Fallback: Climax Bridge's WebSocket stop flow.
-      if (climax.hasWebUi && climax.httpUrl) {
-        window.open(climax.httpUrl + "/dashboard?wrapup=1", "_blank", "noopener");
-      } else {
-        sendClimax({ type: "request_stop" });
-      }
-    }, [sendClimax]);
+    }, []);
 
-    // Report scene playback from the gallery player to Climax Bridge's WebSocket endpoint
-    // so Climax sessions/stats include videos watched inside Gallery Mixed Player.
+    // Climax transport runs through the Stash plugin backend, never directly from the browser:
+    // browsers block cross-origin WebSockets/HTTP from an HTTP Stash page to the Climax host
+    // (Local Network Access / CORS), while the Stash host can reach Climax reliably.
     React.useEffect(
       function () {
         let closed = false;
-        let reconnectTimer = null;
-        function connect() {
-          const climax = climaxRef.current;
-          if (closed || !climax.url) return;
-          let ws;
-          try {
-            ws = new WebSocket(climax.url);
-          } catch (err) {
-            reconnectTimer = setTimeout(connect, 5000);
-            return;
-          }
-          climax.ws = ws;
-          ws.addEventListener("open", function () {
-            if (!climax.stopRequested) {
-              // One Climax session starts when Gallery Player opens and runs until an O is logged.
-              // Re-send on reconnects: Climax's start_session is idempotent and never stops a session.
-              climax.startedSession = true;
-              try {
-                ws.send(JSON.stringify({ type: "start_session" }));
-              } catch (err) {}
-            }
-            if (climax.sceneId) sendClimaxHeartbeat();
-          });
-          ws.addEventListener("message", function (event) {
-            try {
-              const msg = JSON.parse(event.data);
-              if (msg.type === "hello") climax.hasWebUi = !!msg.web_ui;
-              if (msg.type === "o_ack" && climax.pendingO) {
-                const pending = climax.pendingO;
-                climax.pendingO = null;
-                pending.finish(true);
-              } else if (msg.type === "error" && climax.pendingO) {
-                const pending = climax.pendingO;
-                climax.pendingO = null;
-                pending.finish(false);
-              }
-            } catch (err) {}
-          });
-          ws.addEventListener("close", function () {
-            if (climax.ws === ws) climax.ws = null;
-            if (climax.pendingO) {
-              const pending = climax.pendingO;
-              climax.pendingO = null;
-              pending.finish(false);
-            }
-            if (!closed) reconnectTimer = setTimeout(connect, 2000);
-          });
-          ws.addEventListener("error", function () {});
-        }
         (async function () {
           try {
             const data = await graphql("{ configuration { plugins } }");
@@ -530,34 +481,19 @@
             const plugins = (data.configuration && data.configuration.plugins) || {};
             const cfg = plugins["climax-bridge"];
             if (!cfg || cfg.s1Enabled === false) return;
-            const base = String(cfg.s3ClimaxUrl || "http://localhost:9998")
+            climaxRef.current.baseUrl = String(cfg.s3ClimaxUrl || "http://localhost:9998")
               .trim()
               .replace(/\/+$/, "");
-            const token = String(cfg.s4ClimaxToken || "").trim();
-            climaxRef.current.httpUrl = base;
-            climaxRef.current.url =
-              base.replace(/^http/i, "ws") + "/ws" + (token ? "?token=" + encodeURIComponent(token) : "");
+            climaxRef.current.token = String(cfg.s4ClimaxToken || "").trim();
+            climaxRef.current.configured = true;
             startClimaxSession();
-            connect();
           } catch (err) {
             // Climax Bridge not configured / not reachable; ignore.
           }
         })();
         return function () {
           closed = true;
-          if (reconnectTimer) clearTimeout(reconnectTimer);
           const climax = climaxRef.current;
-          if (climax.pendingO) {
-            const pending = climax.pendingO;
-            climax.pendingO = null;
-            pending.finish(false);
-          }
-          if (climax.ws) {
-            try {
-              climax.ws.close();
-            } catch (err) {}
-            climax.ws = null;
-          }
           if (climax.timer) {
             clearInterval(climax.timer);
             climax.timer = null;
@@ -565,7 +501,7 @@
           climax.sceneId = null;
         };
       },
-      [sendClimaxHeartbeat, startClimaxSession]
+      [startClimaxSession]
     );
 
     // Detect O increments (sceneAddO / imageIncrementO) from this tab and end the session.
@@ -1039,46 +975,33 @@
       return { sceneId: sceneId, scene: { id: sceneId, title: title, urls: [markerUrl], files: [] } };
     }, []);
 
-    const sendClimaxOEvent = React.useCallback(
-      function (sceneId, occurredAt) {
-        return new Promise(function (resolve) {
-          if (!sceneId) {
-            resolve(false);
-            return;
-          }
-          const climax = climaxRef.current;
-          if (climax.pendingO) {
-            const previous = climax.pendingO;
-            climax.pendingO = null;
-            previous.finish(false);
-          }
-          if (!climax.ws || climax.ws.readyState !== 1) {
-            resolve(false);
-            return;
-          }
-          let settled = false;
-          const finish = function (ok) {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            if (climax.pendingO && climax.pendingO.finish === finish) climax.pendingO = null;
-            resolve(ok);
-          };
-          const timer = setTimeout(function () {
-            finish(false);
-          }, 2500);
-          climax.pendingO = { finish: finish };
-          const sent = sendClimax({
-            type: "o_event",
-            source: "stash",
-            scene_id: String(sceneId),
-            occurred_at: occurredAt || Date.now(),
-          });
-          if (!sent) finish(false);
+    const sendClimaxOEvent = React.useCallback(async function (sceneId, occurredAt, item) {
+      if (!sceneId) return false;
+      const climax = climaxRef.current;
+      if (!climax.configured) return false;
+      const video = videoRef.current;
+      let state;
+      if (item && (item.type === "embed" || item.stashType === "image")) state = "playing";
+      else if (!video) state = "playing";
+      else state = !video.paused && !video.ended && video.readyState >= 2 ? "playing" : "paused";
+      try {
+        await runClimaxOperation({
+          action: "o_event",
+          scene_id: String(sceneId),
+          occurred_at: occurredAt || Date.now(),
+          tab_id: climax.tabId,
+          source: "stash",
+          state: state,
+          current_time: video ? video.currentTime || 0 : 0,
+          climax_url: climax.baseUrl || "",
+          climax_token: climax.token || "",
         });
-      },
-      [sendClimax]
-    );
+        return true;
+      } catch (err) {
+        climax.lastError = errorMessage(err);
+        return false;
+      }
+    }, []);
 
     const incrementO = React.useCallback(
       async function () {
@@ -1097,11 +1020,8 @@
               } catch (err) {}
             }
             const climax = climaxRef.current;
-            if (climaxSceneId) {
-              climax.sceneId = String(climaxSceneId);
-              sendClimaxHeartbeat(media.type === "embed" || media.stashType === "image" ? "playing" : undefined);
-            }
-            const sent = await sendClimaxOEvent(climaxSceneId, Date.now());
+            if (climaxSceneId) climax.sceneId = String(climaxSceneId);
+            const sent = await sendClimaxOEvent(climaxSceneId, Date.now(), media);
             const patch = { o_counter: value };
             if (companion && companion.sceneId) patch.climaxSceneId = companion.sceneId;
             updateItem(itemIndex, patch);
@@ -1112,8 +1032,11 @@
                   : previous;
               });
             }
-            if (climaxSceneId && !sent && climax.url) {
-              setActionError("O saved in Stash, but Climax did not acknowledge the O event (is Climax connected?)");
+            if (climaxSceneId && !sent && climax.configured) {
+              setActionError(
+                "O saved in Stash, but Climax did not acknowledge the O event" +
+                  (climax.lastError ? ": " + climax.lastError : "")
+              );
             }
             await stopClimaxSession();
           } catch (err) {
@@ -1142,11 +1065,8 @@
             } catch (err) {}
           }
           const climax = climaxRef.current;
-          if (climaxSceneId) {
-            climax.sceneId = String(climaxSceneId);
-            sendClimaxHeartbeat(target.type === "embed" || target.stashType === "image" ? "playing" : undefined);
-          }
-          const sent = await sendClimaxOEvent(climaxSceneId, Date.now());
+          if (climaxSceneId) climax.sceneId = String(climaxSceneId);
+          const sent = await sendClimaxOEvent(climaxSceneId, Date.now(), target);
           const updatedItems = refreshed.items.map(function (item, index) {
             if (index !== targetIndex) return item;
             const patch = { o_counter: value };
@@ -1163,8 +1083,11 @@
           setItems(updatedItems);
           setItemIndex(targetIndex);
           setDownloadMessage("Downloaded and O +1");
-          if (climaxSceneId && !sent && climax.url) {
-            setActionError("O saved in Stash, but Climax did not acknowledge the O event (is Climax connected?)");
+          if (climaxSceneId && !sent && climax.configured) {
+            setActionError(
+              "O saved in Stash, but Climax did not acknowledge the O event" +
+                (climax.lastError ? ": " + climax.lastError : "")
+            );
           }
           await stopClimaxSession();
         } catch (err) {
@@ -1184,7 +1107,6 @@
         incrementItemO,
         ensureImageCompanion,
         updateItem,
-        sendClimaxHeartbeat,
         sendClimaxOEvent,
         stopClimaxSession,
       ]

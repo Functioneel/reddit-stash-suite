@@ -6,11 +6,16 @@ Logs and progress go to stderr in Stash's plugin log format, the result to stdou
 as {"output": ...} or {"error": ...}.
 """
 
+import base64
 import json
+import os
+import socket
 import ssl
+import struct
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 PLUGIN_ID = "reddit-stash-agent"
@@ -88,6 +93,161 @@ def stash_graphql(plugin_input, query):
 def get_settings(plugin_input):
     data = stash_graphql(plugin_input, "query { configuration { plugins } }")
     return (data.get("configuration", {}).get("plugins") or {}).get(PLUGIN_ID) or {}
+
+
+def climax_config(plugin_input):
+    plugins = {}
+    try:
+        data = stash_graphql(plugin_input or {}, "query { configuration { plugins } }")
+        plugins = (data.get("configuration") or {}).get("plugins") or {}
+    except Exception:
+        plugins = {}
+    climax = plugins.get("climax-bridge") or {}
+    base = str(climax.get("s3ClimaxUrl") or "http://localhost:9998").strip().rstrip("/")
+    token = str(climax.get("s4ClimaxToken") or "").strip()
+    return base, token
+
+
+def climax_http_json(url, token, payload, timeout=8):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["X-Climax-Token"] = token
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    context = ssl._create_unverified_context() if url.lower().startswith("https://") else None
+    try:
+        with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
+            raw = response.read()
+        return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Climax HTTP {exc.code} at {url}: {detail[:300]}") from None
+    except Exception as exc:
+        raise RuntimeError(f"Climax request failed at {url}: {exc}") from None
+
+
+def climax_rpc(base, token, cmd, args=None):
+    return climax_http_json(base + "/rpc", token, {"cmd": cmd, "args": args or {}})
+
+
+def climax_heartbeat(base, token, payload):
+    return climax_http_json(base + "/heartbeat", token, payload)
+
+
+def _ws_recv_exact(sock, count):
+    buf = bytearray()
+    while len(buf) < count:
+        chunk = sock.recv(count - len(buf))
+        if not chunk:
+            raise RuntimeError("Climax WebSocket closed unexpectedly")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ws_read_frame(sock):
+    first, second = _ws_recv_exact(sock, 2)
+    opcode = first & 0x0F
+    masked = bool(second & 0x80)
+    length = second & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", _ws_recv_exact(sock, 2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", _ws_recv_exact(sock, 8))[0]
+    mask = _ws_recv_exact(sock, 4) if masked else None
+    payload = _ws_recv_exact(sock, length) if length else b""
+    if mask:
+        payload = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+    return opcode, payload
+
+
+def _ws_send_text(sock, text):
+    data = text.encode("utf-8")
+    header = bytearray([0x81])
+    length = len(data)
+    if length < 126:
+        header.append(0x80 | length)
+    elif length < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", length))
+    mask = os.urandom(4)
+    header.extend(mask)
+    masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(data))
+    sock.sendall(bytes(header) + masked)
+
+
+def climax_ws_o_event(base, token, scene_id, occurred_at):
+    parsed = urllib.parse.urlparse(base)
+    scheme = "wss" if parsed.scheme.lower() in ("https", "wss") else "ws"
+    host = parsed.hostname or "localhost"
+    port = parsed.port or (443 if scheme == "wss" else 80)
+    path = "/ws"
+    if token:
+        path += "?token=" + urllib.parse.quote(token, safe="")
+    host_header = parsed.netloc or f"{host}:{port}"
+
+    sock = socket.create_connection((host, port), timeout=5)
+    sock.settimeout(5)
+    if scheme == "wss":
+        sock = ssl._create_unverified_context().wrap_socket(sock, server_hostname=host)
+    try:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        handshake = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host_header}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(handshake.encode("ascii"))
+        head = b""
+        while not head.endswith(b"\r\n\r\n"):
+            chunk = sock.recv(1)
+            if not chunk:
+                raise RuntimeError("Climax WebSocket handshake failed: connection closed")
+            head += chunk
+            if len(head) > 16384:
+                raise RuntimeError("Climax WebSocket handshake response too large")
+        status_line = head.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+        if " 101 " not in status_line:
+            raise RuntimeError(f"Climax WebSocket rejected handshake: {status_line}")
+
+        _ws_send_text(
+            sock,
+            json.dumps(
+                {
+                    "type": "o_event",
+                    "source": "stash",
+                    "scene_id": str(scene_id),
+                    "occurred_at": int(occurred_at),
+                }
+            ),
+        )
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            opcode, data = _ws_read_frame(sock)
+            if opcode == 0x8:
+                raise RuntimeError("Climax WebSocket closed before acknowledging O event")
+            if opcode != 0x1:
+                continue
+            message = json.loads(data.decode("utf-8", errors="replace"))
+            if message.get("type") == "o_ack":
+                return True
+            if message.get("type") == "error":
+                raise RuntimeError(f"Climax O event failed: {message.get('message')}")
+        raise RuntimeError("Climax did not acknowledge the O event in time")
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
 
 
 class Agent:
@@ -352,35 +512,65 @@ def run_mode(mode, agent, settings, as_task=False, args=None, plugin_input=None)
         return result
 
     if mode == "climax_session":
-        # Server-side RPC to Climax (no browser CORS restrictions). Reads the Climax Bridge URL/token
-        # from Stash plugin settings and calls session_start / session_stop.
-        action = str((args or {}).get("action") or "stop").strip().lower()
-        cmd = "session_stop" if action in ("stop", "end") else "session_start"
-        plugins = {}
+        # Server-side transport to Climax (avoids browser CORS/Local Network Access restrictions).
+        # Actions: start, stop, heartbeat, o_event. Reads Climax Bridge URL/token from Stash settings.
+        args = args or {}
+        action = str(args.get("action") or "stop").strip().lower()
+        base = str(args.get("climax_url") or "").strip().rstrip("/")
+        token = str(args.get("climax_token") or "").strip()
+        if not base:
+            base, token = climax_config(plugin_input)
         try:
-            data = stash_graphql(plugin_input or {}, "query { configuration { plugins } }")
-            plugins = (data.get("configuration") or {}).get("plugins") or {}
-        except Exception:
-            plugins = {}
-        climax = plugins.get("climax-bridge") or {}
-        base = str(climax.get("s3ClimaxUrl") or "http://localhost:9998").strip().rstrip("/")
-        token = str(climax.get("s4ClimaxToken") or "").strip()
-        headers = {"Content-Type": "application/json"}
-        if token:
-            headers["X-Climax-Token"] = token
-        request = urllib.request.Request(
-            base + "/rpc",
-            data=json.dumps({"cmd": cmd, "args": {}}).encode(),
-            headers=headers,
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=8) as response:
-                payload = response.read()
-            log_info(f"Climax {cmd} via {base}")
-            return json.loads(payload) if payload else {}
+            if action in ("start", "stop", "end"):
+                cmd = "session_stop" if action in ("stop", "end") else "session_start"
+                result = climax_rpc(base, token, cmd)
+                log_info(f"Climax {cmd} via {base}")
+                return result
+
+            scene_id = str(args.get("scene_id") or "").strip()
+            if not scene_id:
+                raise RuntimeError(f"climax_session action {action} needs scene_id")
+            tab_id = str(args.get("tab_id") or "gallery_mixed_player")
+            source = str(args.get("source") or "stash")
+            state = str(args.get("state") or "playing")
+            try:
+                current_time = float(args.get("current_time") or 0)
+            except (TypeError, ValueError):
+                current_time = 0.0
+            payload = {
+                "source": source,
+                "tab_id": tab_id,
+                "scene_id": scene_id,
+                "video": {"state": state, "current_time": current_time},
+                "sent_at": int(time.time() * 1000),
+            }
+
+            if action in ("heartbeat", "track"):
+                result = climax_heartbeat(base, token, payload)
+                if not result.get("session_active"):
+                    try:
+                        climax_rpc(base, token, "session_start")
+                    except Exception:
+                        pass
+                    result = climax_heartbeat(base, token, payload)
+                return result
+
+            if action in ("o_event", "o"):
+                result = climax_heartbeat(base, token, payload)
+                if not result.get("session_active"):
+                    try:
+                        climax_rpc(base, token, "session_start")
+                    except Exception:
+                        pass
+                    result = climax_heartbeat(base, token, payload)
+                occurred_at = int(args.get("occurred_at") or int(time.time() * 1000))
+                climax_ws_o_event(base, token, scene_id, occurred_at)
+                log_info(f"Climax O recorded for scene {scene_id}")
+                return {"heartbeat": result, "o_event": True}
+
+            raise RuntimeError(f"Unknown climax_session action: {action}")
         except Exception as exc:
-            raise RuntimeError(f"Climax RPC failed at {base}: {exc}") from None
+            raise RuntimeError(f"Climax {action} failed at {base}: {exc}") from None
 
     if mode == "options":
         return agent.request("/api/options")
