@@ -9,6 +9,7 @@
 > - Placeholder galleries with external media (Reddit images and redgifs preview MP4s) while downloads run
 > - External-media-only mode with manual Download buttons
 > - Reddit username as Stash Photographer metadata
+> - Climax plugin compatibility
 > - Link/unlink performers on downloaded Reddit content, plus performer-page actions
 > - Retention limit (default 500) keeping posts marked with Stash O Count
 > - Companion `plugins/gallery-mixed-player`: fullscreen gallery player for images and linked video scenes with URL/localStorage progress, O Count and Favorite tag actions
